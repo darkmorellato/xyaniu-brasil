@@ -1,0 +1,1100 @@
+#!/usr/bin/env python3
+"""
+Cliente direto do Goofish (Xianyu) — protocolo mtop reverso do site.
+
+O site www.goofish.com fala com https://h5api.m.goofish.com/h5/<api>/1.0/ usando:
+  - appKey fixo 34839810
+  - assinatura sign = md5(token_do_cookie__m_h5_tk + "&" + t + "&" + appKey + "&" + data_json)
+  - POST form-urlencoded com campo data=<json>
+  - cookie _m_h5_tk (token anônimo ou de sessão; o servidor emite no 1º pedido)
+  - parâmetros jsv=2.7.2, v=1.0, type=originaljson, accountSite=xianyu,
+    dataType=json, timeout=20000, api=<api>, sessionOption=AutoLoginOnly
+  - em navegador o baxia ainda anexa bx-ua/bx-umidtoken/bx_et ao corpo; via
+    requests o gateway aceita a chamada com cookies válidos.
+
+O que funciona do Brasil sem login (testado em 20/12/2026, IP residencial BR):
+  - mtop.taobao.idlehome.home.webpc.feed (página 1: 20 anúncios)
+  - mtop.taobao.idle.filter.hitnum.pc.get (contagem oficial da busca)
+  - mtop.taobao.idlemtopsearch.pc.search.suggest (sugestões)
+O que exige sessão logada (cookie `unb` do Xianyu/Taobao):
+  - mtop.taobao.idlemtopsearch.pc.search (resultados da busca)
+  - mtop.taobao.idle.item.web.recommend.list (similares de um item)
+  - mtop.taobao.idle.pc.detail (detalhes do item)
+Sem login o gateway responde RGV587_ERROR / FAIL_SYS_SESSION_EXPIRED.
+
+Cookies: procure em GOOFISH_COOKIES (caminho de arquivo JSON ou header
+"k=v; k2=v2"), ~/.config/goofish-br/cookies.json ou ./goofish_cookies.json.
+Formatos aceitos: lista de cookies do Playwright/browser, storage_state
+{"cookies": [...]}, dict {nome: valor} ou header "k=v; ...".
+Use `node goofish_login.js` para abrir o login do Xianyu e salvar os cookies.
+Proxy opcional (ex.: saída na China/Hong Kong): GOOFISH_PROXY=http://user:pass@host:port
+
+CLI:
+  python3 goofish_direct.py status
+  python3 goofish_direct.py feed [--json]
+  python3 goofish_direct.py hitnum "荣耀Magic9 Pro Max"
+  python3 goofish_direct.py suggest iphone
+  python3 goofish_direct.py search "荣耀Magic9 Pro Max" [--page 1]
+  python3 goofish_direct.py recommend <itemId>
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import requests
+
+APP_KEY = "34839810"
+H5API_ORIGIN = "https://h5api.m.goofish.com"
+VERSION = "1.0"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+API_SEARCH = "mtop.taobao.idlemtopsearch.pc.search"
+API_RECOMMEND = "mtop.taobao.idle.item.web.recommend.list"
+API_FEED = "mtop.taobao.idlehome.home.webpc.feed"
+API_HITNUM = "mtop.taobao.idle.filter.hitnum.pc.get"
+API_SUGGEST = "mtop.taobao.idlemtopsearch.pc.search.suggest"
+API_DETAIL = "mtop.taobao.idle.pc.detail"
+API_AWESOME_DETAIL = "mtop.taobao.idle.awesome.detail"
+API_ITEM_INFO = "mtop.taobao.idle.item.info"
+
+CMD_SEARCH_SPM = ("a21ybx.search.0.0", "a21ybx.home.searchInput.0")
+CMD_HOME_SPM = ("a21ybx.home.0.0", None)
+CMD_ITEM_SPM = ("a21ybx.item.0.0", None)
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+class GoofishError(Exception):
+    """Erro base do cliente direto."""
+
+
+class GoofishLoginRequired(GoofishError):
+    def __init__(self, message="Login no Xianyu necessario (cookie `unb` ausente ou sessao expirada)."):
+        super().__init__(message)
+
+
+class GoofishRiskError(GoofishError):
+    """Bloqueio de risco do baxia (RGV587 / validacao)."""
+
+
+class GoofishTimeout(GoofishError):
+    """Gateway respondeu TIMEOUT::接口超时."""
+
+
+# ---------------------------------------------------------------------------
+# Cookies
+# ---------------------------------------------------------------------------
+def cookie_path() -> Path:
+    env = os.environ.get("GOOFISH_COOKIES", "").strip()
+    if env and not any(c in env for c in ("=", ";")) and "\n" not in env:
+        return Path(env).expanduser()
+    for p in (
+        Path.home() / ".config" / "goofish-br" / "cookies.json",
+        BASE_DIR / "goofish_cookies.json",
+    ):
+        if p.is_file():
+            return p
+    return Path.home() / ".config" / "goofish-br" / "cookies.json"
+
+
+def _parse_cookie_value(raw: str, fmt: str) -> dict:
+    raw = raw.strip()
+    if fmt == "header" or (not raw.startswith(("{", "["))):
+        out = {}
+        for part in raw.split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if k:
+                    out[k] = v
+        return out
+    data = json.loads(raw)
+    return _normalize_cookies_obj(data)
+
+
+def _normalize_cookies_obj(data) -> dict:
+    if isinstance(data, dict) and isinstance(data.get("cookies"), list):
+        data = data["cookies"]
+    if isinstance(data, list):
+        out = {}
+        for c in data:
+            if isinstance(c, dict) and c.get("name"):
+                out[str(c["name"])] = str(c.get("value", ""))
+            elif isinstance(c, str) and "=" in c:
+                k, v = c.split("=", 1)
+                out[k.strip()] = v.strip()
+        return out
+    if isinstance(data, dict):
+        return {str(k): str(v) for k, v in data.items() if isinstance(v, (str, int, float))}
+    return {}
+
+
+def load_cookies() -> dict:
+    env = os.environ.get("GOOFISH_COOKIES", "").strip()
+    if env:
+        if any(c in env for c in ("=", ";")) and not env.startswith(("{", "[")):
+            return _parse_cookie_value(env, "header")
+        if env.startswith(("{", "[")):
+            try:
+                return _parse_cookie_value(env, "json")
+            except Exception:
+                return {}
+        p = Path(env).expanduser()
+        if p.is_file():
+            return _parse_cookie_value(p.read_text(encoding="utf-8-sig"), "json")
+        return {}
+    p = cookie_path()
+    if p.is_file():
+        try:
+            return _parse_cookie_value(p.read_text(encoding="utf-8-sig"), "json")
+        except Exception as e:  # noqa: BLE001
+            print(f"[goofish_direct] falha ao ler cookies {p}: {e}", file=sys.stderr)
+    return {}
+
+
+def save_cookies(cookies: dict, path: str | Path | None = None) -> Path:
+    p = Path(path).expanduser() if path else (Path.home() / ".config" / "goofish-br" / "cookies.json")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    rows = [{"name": k, "value": v, "domain": ".goofish.com", "path": "/"} for k, v in cookies.items()]
+    p.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+    return p
+
+
+def has_login(cookies: dict | None = None) -> bool:
+    c = load_cookies() if cookies is None else cookies
+    # `unb` só aparece depois do login no Xianyu/Taobao.
+    return bool(str(c.get("unb") or "").strip())
+
+
+def forced() -> bool:
+    return os.environ.get("GOOFISH_FORCE_DIRECT", "").strip() in ("1", "true", "yes")
+
+
+def available(cookies: dict | None = None) -> bool:
+    return has_login(cookies) or forced()
+
+
+def proxy_url() -> str | None:
+    v = os.environ.get("GOOFISH_PROXY", "").strip()
+    return v or None
+
+
+def use_browser() -> bool:
+    return os.environ.get("GOOFISH_BROWSER", "").strip() in ("1", "true", "yes")
+
+
+def _browser_data(api: str, payload: dict, spm_cnt: str | None, spm_pre: str | None, timeout: float) -> dict:
+    """Faz a chamada pelo navegador (fetch in-page com baxia), via goofish_browser.js."""
+    script = BASE_DIR / "goofish_browser.js"
+    if not script.is_file():
+        raise GoofishError(f"goofish_browser.js nao encontrado em {script}")
+    cmd = ["node", str(script), "raw", api, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))]
+    cmd += [spm_cnt or "", spm_pre or ""]
+    env = os.environ.copy()
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=max(30, timeout + 25), env=env
+        )
+    except FileNotFoundError as e:
+        raise GoofishError("node nao encontrado para GOOFISH_BROWSER=1") from e
+    except subprocess.TimeoutExpired as e:
+        raise GoofishTimeout(f"goofish_browser.js estourou o tempo em {api}") from e
+    out = (proc.stdout or "").strip().splitlines()
+    try:
+        res = json.loads(out[-1]) if out else {}
+    except ValueError:
+        raise GoofishError(f"resposta invalida do goofish_browser.js: {(proc.stdout or proc.stderr)[:200]}")
+    if res.get("ok"):
+        return res.get("data") or {}
+    ret = res.get("ret") or res.get("error") or "erro"
+    if res.get("error") == "login_required" or _is_login_error(str(ret)) or _is_risk_error(str(ret)):
+        raise GoofishLoginRequired(f"Goofish pediu login/validacao (browser) em {api}: {ret}")
+    raise GoofishTimeout(f"goofish_browser.js: {ret}") if "timeout" in str(res.get("error", "")).lower() else GoofishError(f"goofish_browser.js: {ret}")
+
+
+def _api_data(
+    api: str,
+    payload: dict,
+    *,
+    spm_cnt: str | None = None,
+    spm_pre: str | None = None,
+    timeout: float = 20.0,
+) -> dict:
+    if use_browser():
+        return _browser_data(api, payload, spm_cnt, spm_pre, timeout)
+    s = _new_session()
+    j = _request(
+        s,
+        api,
+        payload,
+        spm_cnt=spm_cnt,
+        spm_pre=spm_pre,
+        timeout=timeout,
+    )
+    return j.get("data") or {}
+
+
+# ---------------------------------------------------------------------------
+# HTTP / mtop
+# ---------------------------------------------------------------------------
+def _new_session(cookies: dict | None = None) -> requests.Session:
+    s = requests.Session()
+    s.headers.update(
+        {
+            "User-Agent": USER_AGENT,
+            "Referer": "https://www.goofish.com/",
+            "Origin": "https://www.goofish.com",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9,pt-BR;q=0.8",
+        }
+    )
+    if cookies is None:
+        cookies = load_cookies()
+    for k, v in (cookies or {}).items():
+        s.cookies.set(k, v, domain=".goofish.com")
+    proxy = proxy_url()
+    if proxy:
+        s.proxies = {"http": proxy, "https": proxy}
+    return s
+
+
+def _ret_str(j: dict) -> str:
+    ret = j.get("ret") if isinstance(j, dict) else None
+    if isinstance(ret, list):
+        return " | ".join(str(x) for x in ret)
+    return str(ret or "")
+
+
+def _is_login_error(ret: str) -> bool:
+    r = ret.upper()
+    return "FAIL_SYS_SESSION_EXPIRED" in r or "SESSION_EXPIRED" in r or "FAIL_SYS_TOKEN" in r
+
+
+def _is_risk_error(ret: str) -> bool:
+    r = ret.upper()
+    return "RGV587" in r or "FAIL_SYS_USER_VALIDATE" in r or "USER_VALIDATE" in r
+
+
+def _request(
+    session: requests.Session,
+    api: str,
+    data: dict,
+    *,
+    spm_cnt: str | None = None,
+    spm_pre: str | None = None,
+    session_option: str = "AutoLoginOnly",
+    timeout: float = 20.0,
+    retries_token: int = 1,
+) -> dict:
+    """Faz uma chamada mtop assinada. Emite o token _m_h5_tk se ainda não existir."""
+    data_json = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    url = f"{H5API_ORIGIN}/h5/{api}/{VERSION}/"
+    last = None
+    for attempt in range(retries_token + 1):
+        token = ""
+        # pode haver mais de um (dominios diferentes); session.cookies.get falharia
+        tk_cookie = next((c.value for c in reversed(list(session.cookies)) if c.name == "_m_h5_tk"), "")
+        if tk_cookie:
+            token = tk_cookie.split("_")[0]
+        t = int(time.time() * 1000)
+        params = [
+            ("jsv", "2.7.2"),
+            ("appKey", APP_KEY),
+            ("v", VERSION),
+            ("type", "originaljson"),
+            ("accountSite", "xianyu"),
+            ("dataType", "json"),
+            ("timeout", "20000"),
+            ("api", api),
+            ("sessionOption", session_option),
+        ]
+        if spm_cnt:
+            params.append(("spm_cnt", spm_cnt))
+        if spm_pre:
+            params.append(("spm_pre", spm_pre))
+        params.append(("t", str(t)))
+        if token:
+            sign = hashlib.md5(f"{token}&{t}&{APP_KEY}&{data_json}".encode("utf-8")).hexdigest()
+            params.append(("sign", sign))
+        try:
+            r = session.post(url, params=params, data={"data": data_json}, timeout=timeout)
+        except requests.Timeout as e:
+            raise GoofishTimeout(f"tempo esgotado em {api}: {e}") from e
+        except requests.RequestException as e:
+            raise GoofishError(f"falha de conexao em {api}: {e}") from e
+        try:
+            j = r.json()
+        except ValueError:
+            raise GoofishError(f"resposta nao-JSON em {api} (HTTP {r.status_code})")
+        last = j
+        ret = _ret_str(j)
+        if "FAIL_SYS_TOKEN_EMPTY" in ret or "FAIL_SYS_TOKEN_EXOIRED" in ret or "FAIL_SYS_TOKEN_EXPIRED" in ret:
+            if attempt < retries_token:
+                continue
+        if "TIMEOUT" in ret.upper():
+            raise GoofishTimeout(f"gateway respondeu {ret} em {api}")
+        if "SUCCESS" in ret:
+            return j
+        if _is_login_error(ret) or _is_risk_error(ret):
+            raise GoofishLoginRequired(
+                f"Goofish pediu login/validacao em {api}: {ret}"
+            )
+        raise GoofishError(f"{api} respondeu: {ret or j}")
+    ret = _ret_str(last or {})
+    raise GoofishError(f"{api} falhou: {ret}")
+
+
+# ---------------------------------------------------------------------------
+# Parsing / normalizacao para o formato do projeto
+# ---------------------------------------------------------------------------
+def _clean(v) -> str:
+    s = str(v or "")
+    s = re.sub(r"<[^>]+>", "", s)
+    s = html.unescape(s)
+    return " ".join(s.split())
+
+
+def _first(*vals) -> str:
+    for v in vals:
+        s = _clean(v)
+        if s:
+            return s
+    return ""
+
+
+def _price(v) -> float:
+    if v is None:
+        return 0.0
+    s = str(v).replace(",", "").replace("¥", "").replace("￥", "").strip()
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    if not m:
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return 0.0
+    try:
+        return float(m.group(0))
+    except ValueError:
+        return 0.0
+
+
+def _https(u: str) -> str:
+    return u.replace("http://", "https://", 1) if u.startswith("http://") else u
+
+
+def _tags_from_fish_tags(fish_tags) -> list[str]:
+    out: list[str] = []
+
+    def walk(x):
+        if isinstance(x, dict):
+            if isinstance(x.get("content"), str):
+                c = x["content"].strip()
+                if c and c not in out:
+                    out.append(c)
+            for v in x.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(x, list):
+            for e in x:
+                walk(e)
+
+    walk(fish_tags)
+    return out
+
+
+def _condition_from_tags(tags: list[str], title: str = "") -> str:
+    for t in tags:
+        if t in ("全新", "几乎全新", "轻微使用痕迹", "明显使用痕迹") or re.match(r"^\d{2}新$", t):
+            return t
+    m = re.search(r"(\d{2,3})\s*新", title or "")
+    if m:
+        return f"{m.group(1)}新"
+    if re.search(r"全新|未拆", title or ""):
+        return "全新"
+    return ""
+
+
+def _base_item(
+    item_id: str,
+    title: str,
+    price,
+    image: str,
+    seller: str,
+    city: str,
+    taxa: float | None,
+    tags: list[str] | None = None,
+    extra: dict | None = None,
+) -> dict:
+    price_f = _price(price)
+    tags = tags or []
+    item = {
+        "id": str(item_id),
+        "titulo": _clean(title),
+        "descricao": _clean(title),
+        "preco_cny": round(price_f, 2),
+        "preco_brl_aprox": round(price_f / taxa, 2) if taxa else None,
+        "imagem": _https(_clean(image)),
+        "loja": _clean(seller),
+        "cidade": _clean(city),
+        "url_goofish": f"https://www.goofish.com/item?id={item_id}",
+        "url_cssbuy": f"https://www.cssbuy.com/item-xianyu-{item_id}.html",
+        "fonte": "goofish",
+        "condicao": _condition_from_tags(tags, _clean(title)),
+        "tags": tags,
+    }
+    if extra:
+        item.update({k: v for k, v in extra.items() if v not in (None, "", [])})
+    return item
+
+
+def _parse_card(card: dict, taxa: float | None) -> dict | None:
+    """Card do feed/recommend (cardData.detailParams...)."""
+    c = card.get("cardData") if isinstance(card, dict) and "cardData" in card else card
+    if not isinstance(c, dict):
+        return None
+    dp = c.get("detailParams") or {}
+    am = c.get("attributeMap") or {}
+    item_id = _first(dp.get("itemId"), c.get("itemId"), am.get("itemId"), am.get("uniqueCode"))
+    if not item_id:
+        return None
+    title = _first(dp.get("title"), (c.get("titleSummary") or {}).get("text"), c.get("title"), am.get("title"))
+    price = _first(dp.get("soldPrice"), am.get("soldPrice"), am.get("firstPrice"), (c.get("priceInfo") or {}).get("price"), c.get("price"))
+    image = _first(dp.get("picUrl"), c.get("picUrl"), am.get("picUrl"), (c.get("mainPicInfo") or {}).get("url"))
+    if not image:
+        imgs = c.get("images") or []
+        if imgs and isinstance(imgs[0], dict):
+            image = imgs[0].get("url") or ""
+    seller = _first(dp.get("userNick"), (c.get("user") or {}).get("userNick"), am.get("userNick"))
+    city = _first(c.get("city"), dp.get("city"), am.get("city"))
+    tags = _tags_from_fish_tags(c.get("fishTags"))
+    hot = _first((c.get("hotPoint") or {}).get("text"))
+    if hot:
+        tags.append(hot)
+    seller_id = _first(dp.get("sellerId"), am.get("sellerId"), c.get("sellerId"), (c.get("user") or {}).get("userId"))
+    return _base_item(
+        item_id, title, price, image, seller, city, taxa, tags,
+        extra={"seller_id": str(seller_id) if seller_id else ""},
+    )
+
+
+def _parse_search_result(data: dict, taxa: float | None) -> list[dict]:
+    """data.resultList do mtop.taobao.idlemtopsearch.pc.search."""
+    out = []
+    seen = set()
+    for entry in data.get("resultList") or []:
+        main = ((entry or {}).get("data") or {}).get("item", {}).get("main") or {}
+        ex = main.get("exContent") or {}
+        if not ex:
+            continue
+        dp = ex.get("detailParams") or {}
+        args = ((main.get("clickParam") or {}).get("args")) or {}
+        item_id = _first(dp.get("itemId"), ex.get("itemId"), args.get("item_id"), args.get("itemId"))
+        if not item_id or item_id in seen:
+            continue
+        seen.add(item_id)
+        title = _first(dp.get("title"), ex.get("title"))
+        price = _first(args.get("price"), dp.get("soldPrice"), ex.get("soldPrice"))
+        image = _first(dp.get("picUrl"), ex.get("picUrl"), ex.get("picUrlUrl"))
+        seller = _first(ex.get("userNickName"), dp.get("userNick"), args.get("userNick"))
+        city = _first(ex.get("area"), args.get("area"), ex.get("province"), args.get("province"))
+        tags = _tags_from_fish_tags(ex.get("fishTags"))
+        cond = _first(ex.get("condition"), args.get("condition"), dp.get("condition"))
+        if cond and cond not in tags:
+            tags.append(cond)
+        want = _first(ex.get("want"), args.get("wantNum"))
+        out.append(
+            _base_item(
+                item_id,
+                title,
+                price,
+                image,
+                seller,
+                city,
+                taxa,
+                tags,
+                extra={
+                    "quero": want,
+                    "seller_id": _first(args.get("seller_id")),
+                    "avatar_vendedor": _https(_first(ex.get("userAvatarUrl"))),
+                },
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# APIs publicas
+# ---------------------------------------------------------------------------
+def search_filters(
+    sort: str = "",
+    publish_days: int = 0,
+    quick_filters: list[str] | None = None,
+    price_min: float | None = None,
+    price_max: float | None = None,
+) -> dict:
+    """
+    Campos de ordenacao/filtro como o site monta (funcao S em p_search-index.js):
+    sortField/sortValue e propValueStr.searchFilter com publishDays, priceRange
+    e quickFilter.
+    """
+    sorts = {
+        "price": ("price", "asc"),
+        "-price": ("price", "desc"),
+        "reduce": ("reduce", "desc"),
+        "modify": ("modify", "desc"),
+        "credit": ("credit", "credit_desc"),
+    }
+    field, value = sorts.get(sort, ("", ""))
+    spec = ""
+    if publish_days:
+        spec += f"publishDays:{int(publish_days)};"
+    if price_min is not None or price_max is not None:
+        lo = 0 if price_min is None else price_min
+        hi = 99999999 if price_max is None else price_max
+        spec += f"priceRange:{lo:g},{hi:.10g};"
+    if quick_filters:
+        spec += "quickFilter:" + ",".join(quick_filters) + ";"
+    return {
+        "fromFilter": bool(field or spec),
+        "sortField": field,
+        "sortValue": value,
+        "propValueStr": {"searchFilter": spec} if spec else {},
+    }
+
+
+def search(
+    keyword: str,
+    page: int = 1,
+    rows_per_page: int = 30,
+    taxa: float | None = None,
+    sort: str = "",
+    publish_days: int = 0,
+    quick_filters: list[str] | None = None,
+    price_min: float | None = None,
+    price_max: float | None = None,
+) -> list[dict]:
+    """Busca oficial do Goofish (mtop.taobao.idlemtopsearch.pc.search). Exige login."""
+    keyword = (keyword or "").strip()
+    if not keyword:
+        return []
+    payload = {
+        "pageNumber": max(1, int(page)),
+        "keyword": keyword,
+        "rowsPerPage": max(1, min(int(rows_per_page or 30), 30)),
+        "customDistance": "",
+        "gps": "",
+        "customGps": "",
+        "searchReqFromPage": "pcSearch",
+        "extraFilterValue": "{}",
+        "userPositionJson": "{}",
+    }
+    payload.update(search_filters(sort, publish_days, quick_filters, price_min, price_max))
+    data = _api_data(
+        API_SEARCH,
+        payload,
+        spm_cnt=CMD_SEARCH_SPM[0],
+        spm_pre=CMD_SEARCH_SPM[1],
+        timeout=22,
+    )
+    return _parse_search_result(data, taxa)
+
+
+def recommend(item_id: str, page: int = 1, page_size: int = 30, taxa: float | None = None) -> list[dict]:
+    """Itens recomendados/similares do Goofish para um anúncio (precisa de login)."""
+    iid = re.sub(r"\D", "", str(item_id or ""))
+    if not iid:
+        raise GoofishError("item_id invalido")
+    payload = {
+        "itemId": iid,
+        "categoryId": "",
+        "pageNum": max(1, int(page)),
+        "pageSize": 30,
+        "reqFrom": "xianyuweb",
+    }
+    data = _api_data(API_RECOMMEND, payload, spm_cnt=CMD_ITEM_SPM[0], timeout=20)
+    cards = data.get("cardList") or []
+    out, seen = [], set()
+    for c in cards:
+        item = _parse_card(c, taxa)
+        if not item or item["id"] in seen:
+            continue
+        seen.add(item["id"])
+        out.append(item)
+    if not out and isinstance(data.get("list"), list):
+        for c in data["list"]:
+            item = _parse_card(c, taxa)
+            if item and item["id"] not in seen:
+                seen.add(item["id"])
+                out.append(item)
+    return out[:page_size]
+
+
+def feed(page: int = 1, taxa: float | None = None) -> list[dict]:
+    """Feed da home do Goofish. Página 1 funciona anônima do Brasil; página 2+ pede login."""
+    data = _api_data(API_FEED, {"pageNumber": max(1, int(page))}, spm_cnt=CMD_HOME_SPM[0], timeout=18)
+    out, seen = [], set()
+    for c in data.get("cardList") or []:
+        item = _parse_card(c, taxa)
+        if not item or item["id"] in seen:
+            continue
+        seen.add(item["id"])
+        out.append(item)
+    return out
+
+
+def hitnum(keyword: str, timeout: float = 10.0) -> int:
+    """Contagem oficial de anúncios para o termo (funciona anônimo)."""
+    keyword = (keyword or "").strip()
+    if not keyword:
+        return 0
+    payload = {
+        "pageNumber": 1,
+        "keyword": keyword,
+        "rowsPerPage": 30,
+        "searchReqFromPage": "pcSearch",
+        "extraFilterValue": "{}",
+        "userPositionJson": "{}",
+        "customDistance": "",
+        "customGps": "",
+        "gps": "",
+    }
+    data = _api_data(
+        API_HITNUM,
+        payload,
+        spm_cnt=CMD_SEARCH_SPM[0],
+        spm_pre=CMD_SEARCH_SPM[1],
+        timeout=timeout,
+    )
+    try:
+        return int(data.get("hitnum") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def suggest(keyword: str, timeout: float = 10.0) -> list[dict]:
+    """Sugestões de busca do Goofish (funciona anônimo)."""
+    keyword = (keyword or "").strip()
+    if not keyword:
+        return []
+    payload = {
+        "inputWords": keyword,
+        "searchReqFromPage": "xyPcHome",
+        "bucketId": 30,
+        "type": 0,
+    }
+    data = _api_data(
+        API_SUGGEST,
+        payload,
+        spm_cnt=CMD_SEARCH_SPM[0],
+        spm_pre=CMD_SEARCH_SPM[1],
+        timeout=timeout,
+    )
+    out = []
+    for it in data.get("items") or []:
+        text = _first(
+            it.get("text") if isinstance(it, dict) else it,
+            it.get("showText") if isinstance(it, dict) else "",
+            it.get("word") if isinstance(it, dict) else "",
+        )
+        if text:
+            out.append(
+                {
+                    "text": text,
+                    "bucket_num": it.get("bucketNum") if isinstance(it, dict) else None,
+                }
+            )
+    return out
+
+
+def _flow_strings(data, chaves):
+    """Procura strings nao mascaradas dentro de flowData...data (ex.: nick completo)."""
+    out = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            d = o.get("data")
+            if isinstance(d, dict):
+                for k in chaves:
+                    v = d.get(k)
+                    if isinstance(v, str) and v and "*" not in v and v not in out:
+                        out.append(v)
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for x in o:
+                walk(x)
+
+    walk(data.get("flowData") or {})
+    return out
+
+
+def _urls_de_imagens(listas):
+    urls = []
+
+    def add(v):
+        if isinstance(v, dict):
+            v = _first(v.get("url"), v.get("originalUrl"), v.get("picUrl"), v.get("src"))
+        u = _https(_clean(v if isinstance(v, str) else ""))
+        if u and ("alicdn.com" in u or u.startswith("http")) and u not in urls:
+            urls.append(u)
+
+    for lista in listas:
+        if isinstance(lista, list):
+            for x in lista:
+                add(x)
+    return urls
+
+
+_AWESOME_BLOCK_UNTIL = 0.0
+
+
+def _parse_awesome_detail(data: dict, iid: str, taxa: float | None) -> dict:
+    item_do = data.get("itemDO") or {}
+    b2c_item = data.get("b2cItemDO") or {}
+    seller_do = data.get("sellerDO") or {}
+    b2c_seller = data.get("b2cSellerDO") or {}
+    track = data.get("trackParams") or {}
+
+    imagens = _urls_de_imagens(
+        [
+            data.get("b2cDetailImageInfos"),
+            item_do.get("imageInfos"),
+            b2c_item.get("imageInfos"),
+        ]
+    )
+    title = _first(item_do.get("title"), b2c_item.get("title"), item_do.get("desc"), data.get("title"))
+    desc = _first(item_do.get("desc"), b2c_item.get("desc"), title)
+    price = _first(item_do.get("soldPrice"), b2c_item.get("soldPrice"), item_do.get("price"), data.get("soldPrice"))
+    seller = _first(b2c_seller.get("nick"), seller_do.get("nick"), data.get("sellerNick"))
+    if not seller or "*" in str(seller):
+        nicks = _flow_strings(data, ("nick",))
+        if nicks:
+            seller = nicks[0]
+    seller_id = _first(
+        seller_do.get("sellerId"),
+        b2c_seller.get("sellerId"),
+        item_do.get("sellerId"),
+        track.get("sellerId"),
+    )
+    city = _first(
+        seller_do.get("city"),
+        seller_do.get("publishCity"),
+        b2c_seller.get("city"),
+        b2c_seller.get("publishCity"),
+        data.get("city"),
+    )
+    avatar = _first(
+        seller_do.get("portraitUrl"),
+        seller_do.get("avatar"),
+        b2c_seller.get("portraitUrl"),
+        b2c_seller.get("avatar"),
+        item_do.get("userAvatarUrl"),
+    )
+    # outros anuncios do vendedor + selos/reputacao
+    seller_itens = []
+    vistos_si = set()
+    for x in (seller_do.get("sellerItems") or b2c_seller.get("sellerItems") or []):
+        if not isinstance(x, dict):
+            continue
+        sid = _first(x.get("itemId"), x.get("id"), x.get("offerId"))
+        if not sid or str(sid) in vistos_si:
+            continue
+        vistos_si.add(str(sid))
+        txt = str(x.get("text") or "")
+        m_pr = re.search(r"[¥￥]\s*([\d,]+(?:\.\d+)?)", txt)
+        preco_si = _first(x.get("soldPrice"), x.get("price"), (m_pr.group(1).replace(",", "") if m_pr else ""))
+        seller_itens.append(
+            {
+                "id": str(sid),
+                "titulo": _clean(_first(x.get("title"), txt)),
+                "preco_cny": _price(preco_si) if preco_si else None,
+                "imagem": _https(_clean(_first(x.get("iconUrl"), x.get("picUrl"), x.get("imageUrl")))),
+                "loja": _clean(seller),
+                "seller_id": str(seller_id) if seller_id and "*" not in str(seller_id) else "",
+                "url_goofish": f"https://www.goofish.com/item?id={sid}",
+                "url_cssbuy": f"https://www.cssbuy.com/item-xianyu-{sid}.html",
+            }
+        )
+        if len(seller_itens) >= 8:
+            break
+
+    seller_tags = []
+    for src in (seller_do, b2c_seller):
+        for chave in ("identityTags", "sellerInfoTags", "sellerInfoTagsV2", "sellerBizTags"):
+            for t in src.get(chave) or []:
+                if isinstance(t, dict):
+                    txt = _first(t.get("text"), t.get("title"), t.get("name"))
+                    if txt and txt not in seller_tags:
+                        seller_tags.append(_clean(txt))
+    try:
+        resposta = float(seller_do.get("replyIn24hRatioDouble") or seller_do.get("replyRatio24h") or 0)
+    except (TypeError, ValueError):
+        resposta = 0
+    def _int_ou(valor):
+        try:
+            return int(float(valor))
+        except (TypeError, ValueError):
+            return valor
+
+    vendedor_info = {
+        "total_itens": _int_ou(_first(seller_do.get("itemCount"), b2c_seller.get("itemCount"))),
+        "vendidos": _int_ou(_first(seller_do.get("hasSoldNumInteger"), b2c_seller.get("hasSoldNumInteger"))),
+        "resposta": round(resposta * 100) if resposta else "",
+        "assinatura": _clean(seller_do.get("signature")),
+        "resumo": _clean(_first(seller_do.get("xianyuSummary"), b2c_seller.get("xianyuSummary")))[:200],
+        "tags": seller_tags[:6],
+    }
+    extra = {
+        "imagens": imagens,
+        "seller_id": str(seller_id) if seller_id and "*" not in str(seller_id) else "",
+        "avatar_vendedor": _https(_clean(avatar)),
+        "vendedor_itens": seller_itens,
+        "vendedor_info": {k: v for k, v in vendedor_info.items() if v not in (None, "", [])},
+        "fonte": "goofish",
+    }
+    base = _base_item(iid, title, price, imagens[0] if imagens else "", seller, city, taxa, None, extra)
+    base["descricao"] = _clean(desc) or base["titulo"]
+    base["imagens"] = imagens
+    return base
+
+
+def _parse_item_info(data: dict, iid: str, taxa: float | None) -> dict:
+    """Fallback publico (idle.item.info): traz todas as fotos, titulo, descricao e preco."""
+    imagens = _urls_de_imagens([data.get("imageInfos"), data.get("absoluteMajorPicture")])
+    title = _first(data.get("title"), data.get("description"))
+    desc = _first(data.get("description"), data.get("title"))
+    reserve = data.get("reservePriceMoney") or {}
+    price = _first(
+        data.get("reservePrice"),
+        reserve.get("amount") if isinstance(reserve, dict) else "",
+        data.get("originalPrice"),
+        data.get("price"),
+    )
+    seller_id = data.get("sellerId")
+    if str(seller_id) in ("0", "None", ""):
+        seller_id = ""
+    city = _first(data.get("city"), data.get("area"))
+    extra = {
+        "imagens": imagens,
+        "seller_id": str(seller_id) if seller_id else "",
+        "fonte": "goofish",
+    }
+    base = _base_item(iid, title, price, imagens[0] if imagens else "", "", city, taxa, None, extra)
+    base["descricao"] = _clean(desc) or base["titulo"]
+    base["imagens"] = imagens
+    return base
+
+
+def detail_public(item_id: str, taxa: float | None = None) -> dict:
+    """Detalhe publico (funciona sem login): galeria completa, titulo, descricao, preco e vendedor."""
+    global _AWESOME_BLOCK_UNTIL
+    iid = re.sub(r"\D", "", str(item_id or ""))
+    if not iid:
+        raise GoofishError("item_id invalido")
+    erro_awesome = None
+    if time.time() >= _AWESOME_BLOCK_UNTIL:
+        try:
+            data = _api_data(API_AWESOME_DETAIL, {"itemId": iid}, spm_cnt=CMD_ITEM_SPM[0], timeout=18)
+            return _parse_awesome_detail(data, iid, taxa)
+        except GoofishLoginRequired as e:
+            # RGV587/risco: nao insiste por 2 min, usa o fallback
+            _AWESOME_BLOCK_UNTIL = time.time() + 120
+            erro_awesome = e
+        except GoofishError as e:
+            erro_awesome = e
+            if "DEL_NOT_FOUND" in str(e):
+                raise
+        except Exception as e:  # noqa: BLE001
+            erro_awesome = e
+    # fallback publico (tambem traz imageInfos)
+    try:
+        data = _api_data(API_ITEM_INFO, {"itemId": iid}, spm_cnt=CMD_ITEM_SPM[0], timeout=15)
+        return _parse_item_info(data, iid, taxa)
+    except Exception:
+        if erro_awesome:
+            raise erro_awesome
+        raise
+
+
+def detail(item_id: str, taxa: float | None = None) -> dict:
+    """Detalhe completo do anuncio (exige login). Extrai galeria, vendedor e descricao."""
+    iid = re.sub(r"\D", "", str(item_id or ""))
+    if not iid:
+        raise GoofishError("item_id invalido")
+    data = _api_data(API_DETAIL, {"itemId": iid}, spm_cnt=CMD_ITEM_SPM[0], timeout=20)
+    item_detail = data.get("itemDetailDO") or {}
+    item_do = item_detail.get("itemDO") or data.get("itemDO") or data.get("item") or {}
+    seller_do = item_detail.get("sellerDO") or item_do.get("sellerDO") or data.get("sellerDO") or {}
+    track = item_detail.get("trackParams") or data.get("trackParams") or {}
+    dp = item_do.get("detailParams") or {}
+
+    title = _first(
+        item_do.get("title"), item_do.get("desc"), dp.get("title"), data.get("title")
+    )
+    desc = _first(
+        item_do.get("desc"),
+        item_do.get("description"),
+        item_do.get("title"),
+        dp.get("title"),
+        data.get("title"),
+    )
+    price = _first(
+        item_do.get("soldPrice"),
+        item_do.get("price"),
+        (item_do.get("priceInfo") or {}).get("price"),
+        dp.get("soldPrice"),
+        data.get("price"),
+    )
+
+    imagens: list[str] = []
+
+    def _add_img(val):
+        if isinstance(val, dict):
+            val = _first(val.get("url"), val.get("originalUrl"), val.get("picUrl"), val.get("src"))
+        u = _https(_clean(val if isinstance(val, str) else ""))
+        if u and u not in imagens:
+            imagens.append(u)
+
+    infos = item_do.get("imageInfos") or data.get("imageInfos") or []
+    if isinstance(infos, list):
+        for x in infos:
+            _add_img(x)
+
+    vinfo = item_do.get("videoPlayInfo") or {}
+    video = ""
+    if isinstance(vinfo, dict):
+        video = _first(vinfo.get("url"), vinfo.get("videoUrl"), vinfo.get("playUrl"))
+        if video:
+            video = _https(_clean(video))
+
+    # fallback para anuncio com foto unica
+    for cand in (
+        dp.get("picUrl"),
+        item_do.get("picUrl"),
+        ((item_do.get("images") or [{}])[0] or {}).get("url") if item_do.get("images") else "",
+    ):
+        _add_img(cand)
+
+    seller = _first(
+        seller_do.get("nick"), item_do.get("userNickName"), dp.get("userNick"), data.get("sellerNick")
+    )
+    city = _first(seller_do.get("publishCity"), seller_do.get("city"), item_do.get("city"), dp.get("city"))
+    seller_id = _first(
+        seller_do.get("sellerId"),
+        seller_do.get("userId"),
+        track.get("sellerId"),
+        item_do.get("sellerId"),
+        dp.get("sellerId"),
+    )
+    avatar = _first(seller_do.get("portraitUrl"), seller_do.get("avatar"), item_do.get("userAvatarUrl"))
+    tags = _tags_from_fish_tags(item_do.get("fishTags"))
+
+    extra = {
+        "imagens": imagens,
+        "seller_id": str(seller_id) if seller_id else "",
+        "avatar_vendedor": _https(_clean(avatar)),
+        "video": video,
+        "fonte": "goofish",
+    }
+    item = _base_item(
+        iid, title, price, imagens[0] if imagens else "", seller, city, taxa, tags, extra
+    )
+    item["descricao"] = _clean(desc) or item["titulo"]
+    item["imagens"] = imagens
+    return item
+
+
+def status() -> dict:
+    cookies = load_cookies()
+    return {
+        "login": has_login(cookies),
+        "force_direct": forced(),
+        "direct_available": available(cookies),
+        "cookies_count": len(cookies),
+        "cookies_path": str(cookie_path()),
+        "cookies_file_exists": cookie_path().is_file(),
+        "proxy": bool(proxy_url()),
+        "browser_mode": use_browser(),
+    }
+
+
+def _print_items(itens: list[dict], as_json: bool):
+    if as_json:
+        print(json.dumps(itens, ensure_ascii=False, indent=2))
+        return
+    if not itens:
+        print("(nenhum item)")
+        return
+    for i, it in enumerate(itens, 1):
+        print(f"{i:>2}. CNY {it['preco_cny']:,.2f}  {it['id']}  {it['titulo'][:80]}")
+        if it.get("loja"):
+            print(f"    loja: {it['loja']}  cidade: {it.get('cidade','')}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Cliente direto do Goofish/Xianyu (mtop reverso).")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status")
+    p_feed = sub.add_parser("feed")
+    p_feed.add_argument("--page", type=int, default=1)
+    p_feed.add_argument("--json", action="store_true")
+    p_hit = sub.add_parser("hitnum")
+    p_hit.add_argument("q")
+    p_sug = sub.add_parser("suggest")
+    p_sug.add_argument("q")
+    p_sug.add_argument("--json", action="store_true")
+    p_search = sub.add_parser("search")
+    p_search.add_argument("q")
+    p_search.add_argument("--page", type=int, default=1)
+    p_search.add_argument("--limit", type=int, default=20)
+    p_search.add_argument("--json", action="store_true")
+    p_rec = sub.add_parser("recommend")
+    p_rec.add_argument("item_id")
+    p_rec.add_argument("--limit", type=int, default=20)
+    p_rec.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    try:
+        if args.cmd == "status":
+            print(json.dumps(status(), ensure_ascii=False, indent=2))
+        elif args.cmd == "feed":
+            itens = feed(page=args.page)
+            _print_items(itens, args.json)
+        elif args.cmd == "hitnum":
+            print(hitnum(args.q))
+        elif args.cmd == "suggest":
+            sug = suggest(args.q)
+            if args.json:
+                print(json.dumps(sug, ensure_ascii=False, indent=2))
+            else:
+                for s in sug:
+                    print(s["text"])
+        elif args.cmd == "search":
+            itens = search(args.q, page=args.page, rows_per_page=30)
+            _print_items(itens[: args.limit], args.json)
+        elif args.cmd == "recommend":
+            itens = recommend(args.item_id)
+            _print_items(itens[: args.limit], args.json)
+    except GoofishError as e:
+        print(f"Erro Goofish: {e}", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""
+Apoio a compra: leitura dos anuncios em chines (condicao, alertas, destaques),
+filtro de versoes internacionais/HK, conversao de link/codigo e cotacao.
+"""
+import re
+import threading
+import time
+import urllib.parse
+
+import requests
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+# ---------------------------------------------------------------------------
+# Condicao e sinais do anuncio
+# ---------------------------------------------------------------------------
+# "无拆修", "没有进过水", "非卡贴机": o termo aparece negado
+_NEGADO = re.compile(r"(无|没有|没|非|未|不是|不带|冇|杜绝|拒绝)[^，,。.！!？?；;、/\s]{0,3}$")
+
+
+def _afirmado(texto, padrao):
+    """True se o padrao aparece pelo menos uma vez sem negacao antes."""
+    for m in re.finditer(padrao, texto):
+        if not _NEGADO.search(texto[max(0, m.start() - 6) : m.start()]):
+            return True
+    return False
+
+
+def nota_condicao(titulo):
+    """Nota 0-100 (100 = novo/lacrado) ou None se o anuncio nao informa."""
+    t = titulo or ""
+    if re.search(r"几乎全新|准新|仅拆|拆封未用|仅开封", t):
+        return 98
+    m = re.search(r"(?<![\d.])(\d{1,2}(?:\.\d)?)\s*成新", t)
+    if m:
+        v = float(m.group(1))
+        return int(v * 10) if v <= 10 else int(v)
+    m = re.search(r"(?<![\d.])(9\.\d|[5-9]\d)\s*新(?![款品版])", t)
+    if m:
+        v = float(m.group(1))
+        return int(v * 10) if v < 10 else int(v)
+    if re.search(r"全新(?!电池|屏|后盖|外壳|原装屏|款)|未拆封|未激活|未开封|未使用|未拆(?![修机])", t):
+        return 100
+    return None
+
+
+def rotulo_condicao(nota):
+    if nota is None:
+        return ""
+    if nota >= 100:
+        return "Novo"
+    return f"{nota}新"
+
+
+# (id, texto em pt, nivel, regex). nivel "nao_venda" = nao e o produto a venda.
+_ALERTAS = (
+    ("aluguel", "Aluguel, não venda", "nao_venda", r"出租|租赁|短租|日租|租期"),
+    ("procura", "Anúncio de quem quer comprar", "nao_venda", None),
+    ("replica", "Possível réplica", "nao_venda", r"高仿|仿品|复刻|山寨|精仿"),
+    ("isca", "Isca / sorteio", "nao_venda", r"盲盒|福袋|抽奖|拼手气|盲拍|幸运盒|神秘盒|抽盲|福利墙"),
+    ("bloqueio_operadora", "Bloqueado em operadora", "grave", r"卡贴|有锁|运营商锁|网络锁"),
+    ("mdm", "Bloqueio de empresa (MDM)", "grave", r"监管机|监管锁|配置锁|MDM"),
+    ("conta", "Trava de conta (ID)", "grave", r"ID锁|带ID|有ID|激活锁|账号锁"),
+    ("defeito", "Com defeito / para peças", "grave", r"故障|不开机|尸体机|配件机|坏了|有问题|暗病"),
+    ("agua", "Teve contato com água", "grave", r"进水|进过水|泡水"),
+    ("quebrado", "Trincado / quebrado", "grave", r"碎屏(?!险)|屏碎|裂痕|开裂|屏裂"),
+    ("reparo", "Já foi aberto ou consertado", "atencao", r"拆修|维修过|修过|拆过|拆屏|拆机(?!件)|换过(?!手机|新机|新手机)|更换过|换屏|换外屏|换后盖"
+     r"|换了(?=屏|外屏|电池|后盖|外壳|主板|玻璃)|(?:屏|屏幕|外屏|电池|后盖|主板|玻璃)换(?:过|了)"),
+    ("tela", "Tela não original", "atencao", r"后压屏|国产屏|组装屏|非原装屏"),
+    ("expandido", "Memória modificada", "atencao", r"扩容"),
+    ("mostruario", "Aparelho de mostruário", "atencao", r"展示机|样机|演示机"),
+    ("recondicionado", "Recondicionado", "atencao", r"官翻|翻新"),
+    ("sinal", "Preço pode ser só sinal", "atencao", r"定金|订金|预售|预定|勿直接拍|私聊改价|拍前联系|拍前咨询"),
+)
+
+_DESTAQUES = (
+    ("Lacrado", r"全新未拆|未拆封|未激活|未开封"),
+    ("Sem reparos", r"无拆无修|无拆修|未拆修|无任何拆修"),
+    ("Hong Kong", r"港版|港行|香港版"),
+    ("Internacional", r"国际版|國際版|全球版|海外版|(?i:(?<![A-Za-z])global(?![A-Za-z]))"),
+    ("Versão EUA", r"美版"),
+    ("Versão Japão", r"日版"),
+    ("Versão China", r"国行"),
+    ("Com nota", r"带发票|有发票|发票齐"),
+    ("Na garantia", r"在保|保修期内"),
+)
+
+
+_DAIGOU_RE = re.compile(r"代购|代买|代拍|代取|代下单|代付|代收|跑腿|人肉|背回|拼单|直邮|免税|海外购|全球购")
+_DAIGOU_ORIGENS = (
+    ("香港", "Hong Kong"), ("港代", "Hong Kong"), ("日本", "Japão"), ("日代", "Japão"),
+    ("韩国", "Coreia"), ("韩代", "Coreia"), ("澳门", "Macau"), ("澳代", "Macau"),
+    ("美国", "EUA"), ("美代", "EUA"), ("台湾", "Taiwan"), ("欧洲", "Europa"),
+    ("英国", "Reino Unido"), ("法国", "França"), ("德国", "Alemanha"),
+    ("澳洲", "Austrália"), ("加拿大", "Canadá"), ("免税", "Duty-free"), ("直邮", "Envio direto"),
+)
+
+
+
+def _cap_token(s):
+    s = str(s or "").upper().replace(" ", "")
+    return s.replace("TB", "T").replace("GB", "G")
+
+
+def _caps_do_rotulo(rotulo):
+    rot = str(rotulo or "")
+    caps = [_cap_token(x) for x in re.findall(r"\d+\s*(?:TB|GB|T|G)", rot, re.I)]
+    for parte in rot.split("+"):
+        if re.search(r"\d", parte):
+            caps.append(_cap_token(parte))
+    return caps
+
+
+def extrair_capacidades(texto):
+    """Lista normalizada de capacidades citadas no texto (ex.: ['512GB', '1TB'])."""
+    t = str(texto or "")
+    caps = []
+    for m in _CAP_UNIT_RE.finditer(t):
+        rot = _norm_cap(re.sub(r"[^0-9]", "", m.group(2)), re.sub(r"[^A-Za-z]", "", m.group(2)))
+        if rot not in caps:
+            caps.append(rot)
+    for m in _CAP_BARE_RE.finditer(t):
+        num = int(m.group(1))
+        rot = _norm_cap(num, "TB" if num == 1024 else "GB")
+        if rot not in caps:
+            caps.append(rot)
+    caps.sort(key=_cap_order)
+    return caps[:8]
+
+
+def tem_versao(item, capacidade):
+    """True se o item tem uma versao/capacidade (ex.: 1TB, 512GB) detectada."""
+    alvo = _cap_token(capacidade)
+    if not alvo:
+        return True
+    for rot in item.get("capacidades") or []:
+        if alvo in _caps_do_rotulo(rot) or _cap_token(rot) == alvo:
+            return True
+    for v in item.get("versoes") or []:
+        if alvo in _caps_do_rotulo(v.get("rotulo")):
+            return True
+    return False
+
+
+def preco_versao(item, capacidade):
+    """Preco da versao pedida (ex.: 1TB) ou None se nao houver preco dela."""
+    alvo = _cap_token(capacidade)
+    if not alvo:
+        return None
+    for v in item.get("versoes") or []:
+        if alvo in _caps_do_rotulo(v.get("rotulo")) and v.get("preco") is not None:
+            return float(v["preco"])
+    return None
+
+def daigou_info(titulo, loja=""):
+    """Detecta anuncio de daigou (代购) e a origem quando citada."""
+    texto = f"{titulo or ''} {loja or ''}"
+    if not _DAIGOU_RE.search(texto):
+        return {"daigou": False, "daigou_origem": ""}
+    origem = ""
+    for chave, nome in _DAIGOU_ORIGENS:
+        if chave in texto:
+            origem = nome
+            break
+    return {"daigou": True, "daigou_origem": origem}
+
+
+
+# ---------------------------------------------------------------------------
+# Versoes / capacidades citadas no anuncio (ex.: "512：9999 1T：13749")
+# ---------------------------------------------------------------------------
+_CAP_UNIT_RE = re.compile(
+    r"(?<!\d)(?:(\d{1,2})\s*[+＋]\s*)?(\d{1,4}\s*(?:GB|TB|G|T))(?![A-Za-z])", re.I
+)
+_CAP_PRICE_RE = re.compile(
+    r"(?<!\d)(?:(\d{1,2})\s*[+＋]\s*)?(\d{1,4}\s*(?:GB|TB|G|T))(?![A-Za-z])"
+    r"[^\dA-Za-z]{0,6}?[¥￥]?\s*(\d{3,6}(?:\.\d+)?)",
+    re.I,
+)
+_CAP_BARE_RE = re.compile(r"(?<!\d)(64|128|256|512|1024)\s*[:：]\s*[¥￥]?\s*(\d{3,6}(?:\.\d+)?)")
+_CAP_VALUES = {64, 128, 256, 512, 1024}
+
+
+def _norm_cap(num, unit):
+    n = int(num)
+    u = unit.upper().replace(" ", "")
+    if u in ("T", "TB") or n == 1024:
+        tb = n if u in ("T", "TB") else 1
+        return f"{tb}TB"
+    return f"{n}GB"
+
+
+def _cap_order(rotulo):
+    ms = re.findall(r"(\d+)\s*(TB|GB|T|G)", rotulo, re.I)
+    if ms:
+        n, u = int(ms[-1][0]), ms[-1][1].upper()
+        return n * 1024 if u.startswith("T") else n
+    nums = re.findall(r"\d+", rotulo)
+    return int(nums[-1]) if nums else 0
+
+
+def extrair_versoes(texto, preco_base=None, titulo=None):
+    """Extrai capacidades/versoes e precos citados no texto do anuncio.
+
+    Devolve lista ordenada [{'rotulo': '512GB', 'preco': 8899.0}, {'rotulo': '1TB', 'preco': 11999.0}].
+    Retorna [] quando so ha uma capacidade sem opcao de escolha.
+    """
+    t = str(texto or "")
+    encontrados = {}  # rotulo -> preco ou None
+    ordem = []
+
+    def add(rotulo, preco=None):
+        if not rotulo:
+            return
+        if rotulo not in encontrados:
+            encontrados[rotulo] = preco
+            ordem.append(rotulo)
+        elif preco is not None and encontrados[rotulo] is None:
+            encontrados[rotulo] = preco
+
+    # pares capacidade + preco (ex.: "1TB ¥11500", "512GB～8899", "12+512G 8450")
+    for m in _CAP_PRICE_RE.finditer(t):
+        ram, cap, pr = m.group(1), m.group(2), m.group(3)
+        rot = _norm_cap(re.sub(r"[^0-9]", "", cap), re.sub(r"[^A-Za-z]", "", cap))
+        if ram:
+            rot = f"{ram}+{rot}"
+        add(rot, float(pr))
+    # capacidades sem unidade no formato "512：9999"
+    for m in _CAP_BARE_RE.finditer(t):
+        num, pr = int(m.group(1)), float(m.group(2))
+        rot = _norm_cap(num, "TB" if num == 1024 else "GB")
+        add(rot, pr)
+    # demais capacidades citadas sem preco (ex.: "1TB" no meio da descricao)
+    for m in _CAP_UNIT_RE.finditer(t):
+        ram, cap = m.group(1), m.group(2)
+        rot = _norm_cap(re.sub(r"[^0-9]", "", cap), re.sub(r"[^A-Za-z]", "", cap))
+        if ram:
+            rot = f"{ram}+{rot}"
+        add(rot, None)
+
+    # associa o preco base do anuncio a primeira capacidade sem preco
+    try:
+        base = float(preco_base) if preco_base else None
+    except (TypeError, ValueError):
+        base = None
+    if base and base > 1:
+        for rot in ordem:
+            if encontrados[rot] is None:
+                encontrados[rot] = base
+                break
+
+    itens = [{"rotulo": r, "preco": encontrados[r]} for r in ordem]
+    itens.sort(key=lambda x: _cap_order(x["rotulo"]))
+    # so interessa quando ha mais de uma versao OU uma versao com preco diferente
+    if len(itens) < 2:
+        if len(itens) == 1 and itens[0]["preco"] is not None and base and abs(itens[0]["preco"] - base) > 0.01:
+            return itens
+        return []
+    return itens[:6]
+
+def analisar(titulo, preco_cny=None, loja=""):
+    """Devolve condicao, alertas, destaques, frete_gratis e daigou a partir do titulo."""
+    t = titulo or ""
+    cabeca = t[:24]
+    alertas = []
+    for ident, texto, nivel, padrao in _ALERTAS:
+        if ident == "procura":
+            achou = bool(re.search(r"求购|收购|高价收|(?<!支持)(?<!可)回收|收一个|求一个|蹲一个|仅求|求收", cabeca))
+        else:
+            achou = _afirmado(t, padrao)
+        if achou:
+            alertas.append({"id": ident, "texto": texto, "nivel": nivel})
+    try:
+        preco = float(preco_cny or 0)
+    except (TypeError, ValueError):
+        preco = 0.0
+    if 0 < preco <= 1.0 and not any(a["id"] == "isca" for a in alertas):
+        alertas.append({"id": "isca", "texto": "Preço simbólico", "nivel": "nao_venda"})
+
+    nota = nota_condicao(t)
+    destaques = [nome for nome, padrao in _DESTAQUES if _afirmado(t, padrao)]
+    # nao tranquiliza o comprador quando o proprio anuncio cita conserto
+    if any(a["id"] in ("reparo", "tela") for a in alertas) and "Sem reparos" in destaques:
+        destaques.remove("Sem reparos")
+    dg = daigou_info(t, loja)
+    return {
+        "nota_condicao": nota,
+        "condicao": rotulo_condicao(nota),
+        "alertas": alertas,
+        "destaques": destaques,
+        "frete_gratis": _afirmado(t, r"包邮"),
+        "daigou": dg["daigou"],
+        "daigou_origem": dg["daigou_origem"],
+        "versoes": extrair_versoes(t, preco_cny, titulo),
+        "capacidades": extrair_capacidades(t),
+    }
+
+
+def enriquecer(item):
+    """Anexa a analise ao item (modifica e devolve o proprio dict)."""
+    texto = item.get("descricao") or item.get("titulo") or ""
+    analise = analisar(texto, item.get("preco_cny"), item.get("loja") or "")
+    tags = item.get("tags") or []
+    if "包邮" in tags:
+        analise["frete_gratis"] = True
+    item.update(analise)
+    return item
+
+
+def marcar_precos_fora_do_padrao(itens, minimo=6, fracao=0.25):
+    """Alerta anuncios muito mais baratos que a mediana (acessorio, caixa ou golpe)."""
+    precos = sorted(float(i.get("preco_cny") or 0) for i in itens if (i.get("preco_cny") or 0) > 1)
+    if len(precos) < minimo:
+        return
+    mediana = precos[len(precos) // 2]
+    for item in itens:
+        if 0 < float(item.get("preco_cny") or 0) < mediana * fracao:
+            alertas = item.setdefault("alertas", [])
+            if not any(a["id"] == "barato" for a in alertas):
+                alertas.insert(0, {"id": "barato", "texto": "Muito abaixo da média", "nivel": "atencao"})
+
+
+def nao_e_venda(item):
+    return any(a["nivel"] == "nao_venda" for a in item.get("alertas") or [])
+
+
+def combina_condicao(item, cond):
+    if not cond:
+        return True
+    nota = item.get("nota_condicao")
+    if nota is None:
+        return False
+    return nota >= {"novo": 100, "99": 97, "95": 92}.get(cond, 0)
+
+
+# ---------------------------------------------------------------------------
+# Filtro "Global / Hong Kong": somente versoes internacionais, sem modelo chines
+# ---------------------------------------------------------------------------
+GLOBAL_STRONG_CN = (
+    "港版", "港行", "香港版", "港澳版", "国际版", "國際版", "全球版", "海外版",
+    "外版", "港水", "国际型号", "國際型號",
+)
+GLOBAL_WEAK_CN = (
+    "香港", "亚太版", "亞太版", "台版", "美版", "日版", "韩版", "韓版", "欧版",
+    "歐版", "英版", "澳版", "加版", "新加坡版", "马来版", "馬來版",
+)
+GLOBAL_STRONG_RE = re.compile(r"(?i)(?<![A-Za-z])(global|hk|hong\s*kong|international)(?![A-Za-z])")
+GLOBAL_EXCLUDE_CN = (
+    "国行", "国内版", "国內版", "中国版", "中國版", "大陆版", "大陸版", "国版",
+)
+GLOBAL_EXCLUDE_RE = re.compile(r"(?i)(china\s+version|chinese\s+version|cn\s+version|mainland\s+version)")
+GLOBAL_NEGATION_RE = re.compile(r"(非国行|不是国行|非国内版|非中国大陆版|无国行|冇国行|不是国内版)")
+
+
+def pede_versao_global(q):
+    q = q or ""
+    return any(t in q for t in GLOBAL_STRONG_CN + GLOBAL_WEAK_CN) or bool(GLOBAL_STRONG_RE.search(q))
+
+
+def is_global_item(it):
+    """True se o anuncio e de versao internacional/HK e nao de modelo chines (国行)."""
+    partes = [it.get("titulo") or "", it.get("descricao") or ""]
+    tags = it.get("tags") or []
+    if isinstance(tags, list):
+        partes.append(" ".join(str(t) for t in tags))
+    texto = " ".join(partes)
+    # remove negacoes antes de procurar termos de versao chinesa (ex.: "非国行")
+    texto_cn = GLOBAL_NEGATION_RE.sub(" ", texto)
+    if any(t in texto for t in GLOBAL_STRONG_CN) or GLOBAL_STRONG_RE.search(texto):
+        return True
+    if not any(t in texto for t in GLOBAL_WEAK_CN):
+        return False
+    return not (any(t in texto_cn for t in GLOBAL_EXCLUDE_CN) or GLOBAL_EXCLUDE_RE.search(texto_cn))
+
+
+# ---------------------------------------------------------------------------
+# Link / codigo do anuncio
+# ---------------------------------------------------------------------------
+_URL_RE = re.compile(
+    r"(?:https?://|fleamarket://|(?<![\w./])(?:www\.|h5\.m\.|m\.)?(?:goofish\.com|cssbuy\.com|tb\.cn)/)"
+    r"[^\s'\"<>，。」】）]+"
+)
+_HOSTS_CURTOS = ("m.tb.cn", "tb.cn")
+
+
+def _host_em(host, *dominios):
+    return any(host == d or host.endswith("." + d) for d in dominios)
+
+
+def _id_de_url(url):
+    if "://" not in url:
+        url = "https://" + url
+    try:
+        p = urllib.parse.urlparse(url)
+        host = (p.hostname or "").lower()
+    except ValueError:
+        return None
+    qs = urllib.parse.parse_qs(p.query)
+    achado = None
+    if p.scheme == "fleamarket" or _host_em(host, "goofish.com", "2.taobao.com"):
+        achado = (qs.get("id") or qs.get("itemId") or [""])[0]
+    elif _host_em(host, "cssbuy.com"):
+        m = re.search(r"item-xianyu-(\d+)", p.path)
+        if m:
+            achado = m.group(1)
+        elif (qs.get("type") or [""])[0] == "xianyu":
+            achado = (qs.get("id") or [""])[0]
+    return achado if achado and re.fullmatch(r"\d{6,20}", achado) else None
+
+
+def _resolver_link_curto(url, timeout=10):
+    """Abre um link de compartilhamento m.tb.cn e le o id do anuncio."""
+    p = urllib.parse.urlparse(url if "://" in url else "https://" + url)
+    host = (p.hostname or "").lower()
+    if host not in _HOSTS_CURTOS:
+        return None
+    # monta a URL so com host permitido + caminho (sem usuario/porta do texto colado)
+    alvo = urllib.parse.urlunparse(("https", host, p.path, "", p.query, ""))
+    r = requests.get(alvo, headers={"User-Agent": USER_AGENT}, timeout=timeout, allow_redirects=False)
+    destino = r.headers.get("Location") or ""
+    if destino:
+        return _id_de_url(destino)
+    for u in _URL_RE.findall(r.text[:200_000]):
+        achado = _id_de_url(u.replace("&amp;", "&"))
+        if achado:
+            return achado
+    return None
+
+
+def extrair_id(texto, resolver=True):
+    """Aceita codigo, link do Goofish/CSSBuy ou texto de compartilhamento do app."""
+    texto = (texto or "").strip()
+    if re.fullmatch(r"\d{9,20}", texto):
+        return texto
+    curtos = []
+    for url in _URL_RE.findall(texto):
+        achado = _id_de_url(url)
+        if achado:
+            return achado
+        if any(h in url for h in _HOSTS_CURTOS):
+            curtos.append(url)
+    if resolver:
+        for url in curtos[:2]:
+            try:
+                achado = _resolver_link_curto(url)
+            except requests.RequestException:
+                continue
+            if achado:
+                return achado
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Cotacao
+# ---------------------------------------------------------------------------
+_COTACAO = {"ts": 0.0, "dados": None}
+_COTACAO_LOCK = threading.Lock()
+
+
+def _awesomeapi():
+    d = requests.get("https://economia.awesomeapi.com.br/json/last/CNY-BRL,USD-BRL", timeout=8).json()
+    return {
+        "cny_brl": float(d["CNYBRL"]["bid"]),
+        "usd_brl": float(d["USDBRL"]["bid"]),
+        "fonte": "AwesomeAPI (mercado)",
+    }
+
+
+def _er_api():
+    r = requests.get("https://open.er-api.com/v6/latest/CNY", timeout=8).json()["rates"]
+    return {
+        "cny_brl": float(r["BRL"]),
+        "usd_brl": float(r["BRL"]) / float(r["USD"]),
+        "fonte": "open.er-api.com (mercado)",
+    }
+
+
+def cotacao(taxa_hubbuy=None, fontes=None):
+    """
+    {cny_brl: reais por yuan, usd_brl, fonte}. `taxa_hubbuy` e uma funcao de
+    reserva que devolve yuans por real (formato do Hubbuy, com agio).
+    """
+    with _COTACAO_LOCK:
+        if _COTACAO["dados"] and time.time() - _COTACAO["ts"] < 3600:
+            return _COTACAO["dados"]
+        dados = None
+        for fonte in fontes or (_awesomeapi, _er_api):
+            try:
+                dados = fonte()
+                break
+            except (requests.RequestException, ValueError, KeyError, TypeError, ZeroDivisionError):
+                continue
+        if dados is None and taxa_hubbuy:
+            yuans = taxa_hubbuy()
+            if yuans:
+                dados = {"cny_brl": 1.0 / yuans, "usd_brl": None, "fonte": "Hubbuy (com ágio)"}
+        if dados is None:
+            return _COTACAO["dados"] or {"cny_brl": None, "usd_brl": None, "fonte": None}
+        _COTACAO.update(ts=time.time(), dados=dados)
+        return dados

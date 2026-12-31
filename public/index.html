@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>闲鱼 BR · Compre na China pelo Brasil</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%23FFE60F'/><text y='.82em' x='50%' text-anchor='middle' font-size='66' font-weight='900'>鱼</text></svg>" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="theme-color" content="#ffe60f" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="header-main">
+      <a class="logo" href="/" data-home aria-label="Início">闲鱼<small>BR</small></a>
+
+      <div class="search-container">
+        <form id="search-form" class="search-input" role="search" autocomplete="off">
+          <input id="q" type="text" placeholder="Busque ou cole um link / código do anúncio" aria-label="Buscar ou colar link" />
+          <button type="button" id="img-search-btn" class="img-search-btn" title="Buscar por imagem" aria-label="Buscar por imagem">📷</button>
+          <button type="submit" class="search-btn">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            Buscar
+          </button>
+        </form>
+        <div id="suggest" class="suggest" hidden></div>
+        <div id="hot-words" class="hot-words"></div>
+      </div>
+
+      <nav class="header-right">
+        <button class="nav-item" data-open="list">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 20s-7-4.4-9-9c-1.2-3 .8-6 3.8-6 2 0 3.6 1 5.2 3 1.6-2 3.2-3 5.2-3 3 0 5 3 3.8 6-2 4.6-9 9-9 9z"/></svg>
+          Minha lista <span id="list-count" class="count" hidden>0</span>
+        </button>
+        <button class="nav-item" data-open="guide">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
+          Como comprar
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div id="notice" class="notice" hidden></div>
+
+    <!-- Início -->
+    <section id="home">
+      <div class="panel top-panel">
+        <div id="categories" class="cate-card"></div>
+        <div class="promos">
+          <button class="promo promo-yellow" data-search="手机" data-global="1">
+            <span class="promo-title">Celulares Global / HK</span>
+            <span class="promo-sub">Sem modelo chinês (国行)</span>
+            <span class="promo-art">📱</span>
+          </button>
+          <form id="paste-form" class="promo promo-blue">
+            <span class="promo-title">Colar no CSSBuy</span>
+            <span class="promo-sub">Link do Goofish, do app ou código</span>
+            <span class="paste-row">
+              <input id="paste-input" type="text" placeholder="Cole aqui" aria-label="Link ou código do anúncio" />
+              <button type="submit">Converter</button>
+            </span>
+          </form>
+          <button class="promo promo-green" data-open="calc">
+            <span class="promo-title">Quanto chega no Brasil?</span>
+            <span class="promo-sub">Frete, imposto de importação e ICMS</span>
+            <span class="promo-art">🧮</span>
+          </button>
+          <button class="promo promo-pink" data-open="guide">
+            <span class="promo-title">Primeira compra?</span>
+            <span class="promo-sub">Passo a passo e cuidados</span>
+            <span class="promo-art">📦</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Conteúdo: abas na home, filtros na busca -->
+    <section class="panel feeds">
+      <div id="tabs" class="tabs"></div>
+
+      <div id="filters" class="filters" hidden>
+        <div class="result-head">
+          <h1 id="result-title"></h1>
+          <span id="result-meta"></span>
+        </div>
+
+        <div class="filter-row">
+          <div class="dropdown" data-dropdown="general">
+            <button type="button" class="filter-item"><span data-label>Relevância</span><i class="caret"></i></button>
+            <div class="menu">
+              <button type="button" data-sort="relevance">Relevância</button>
+              <button type="button" data-sort="modify" data-login>Atualizados há pouco</button>
+              <button type="button" data-sort="credit" data-login>Crédito do vendedor</button>
+            </div>
+          </div>
+          <button type="button" class="filter-item" data-sort="reduce" data-login>Baixou o preço</button>
+          <div class="dropdown" data-dropdown="published">
+            <button type="button" class="filter-item" data-login><span data-label>Publicação</span><i class="caret"></i></button>
+            <div class="menu">
+              <button type="button" data-published="0">Qualquer data</button>
+              <button type="button" data-published="3">Últimos 3 dias</button>
+              <button type="button" data-published="7">Últimos 7 dias</button>
+              <button type="button" data-published="14">Últimos 14 dias</button>
+            </div>
+          </div>
+          <div class="dropdown" data-dropdown="price">
+            <button type="button" class="filter-item"><span data-label>Preço</span><i class="caret"></i></button>
+            <div class="menu">
+              <button type="button" data-sort="price">Menor para maior</button>
+              <button type="button" data-sort="-price">Maior para menor</button>
+              <button type="button" data-sort="deal">⚡ Oportunidades (vs mediana)</button>
+            </div>
+          </div>
+          <form id="price-form" class="price-range">
+            <input id="min" type="number" min="0" step="any" placeholder="¥ mín" aria-label="Preço mínimo em yuan" />
+            <span>-</span>
+            <input id="max" type="number" min="0" step="any" placeholder="¥ máx" aria-label="Preço máximo em yuan" />
+            <button type="submit">OK</button>
+          </form>
+          <div class="dropdown" data-dropdown="cap">
+            <button type="button" class="filter-item"><span data-label>Capacidade</span><i class="caret"></i></button>
+            <div class="menu">
+              <button type="button" data-cap="">Qualquer capacidade</button>
+              <button type="button" data-cap="256GB">256GB</button>
+              <button type="button" data-cap="512GB">512GB</button>
+              <button type="button" data-cap="1TB">1TB</button>
+              <button type="button" data-cap="2TB">2TB</button>
+            </div>
+          </div>
+          <div class="dropdown" data-dropdown="cond">
+            <button type="button" class="filter-item"><span data-label>Estado</span><i class="caret"></i></button>
+            <div class="menu">
+              <button type="button" data-cond="">Qualquer estado</button>
+              <button type="button" data-cond="novo">Somente novo</button>
+              <button type="button" data-cond="99">99新 ou melhor</button>
+              <button type="button" data-cond="95">95新 ou melhor</button>
+            </div>
+          </div>
+          <button type="button" id="global-toggle" class="chip" aria-pressed="false">🌍 Global / HK</button>
+          <label class="page-size">Por página
+            <select id="page-size" aria-label="Itens por página">
+              <option value="12">12</option>
+              <option value="24" selected>24</option>
+              <option value="36">36</option>
+              <option value="48">48</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="check-row">
+          <label data-login><input type="checkbox" data-quick="filterPersonal" />Vendedor particular</label>
+          <label data-login><input type="checkbox" data-quick="filterAppraise" />Com verificação (验货宝)</label>
+          <label><input type="checkbox" data-quick="filterFreePostage" />Frete grátis na China</label>
+          <label data-login><input type="checkbox" data-quick="filterHighLevelYxpSeller" />Loja destaque</label>
+          <label><input type="checkbox" data-quick="filterNew" />Novo</label>
+          <label data-login><input type="checkbox" data-quick="inspectedPhone" />Inspecionado (严选)</label>
+          <label><input type="checkbox" data-flag="ocultar_iscas" />Ocultar iscas e aluguel</label>
+          <label><input type="checkbox" data-flag="sem_alertas" />Só sem alertas</label>
+          <label><input type="checkbox" data-flag="similares" />Buscar variações</label>
+          <label title="Mostra apenas anúncios de daigou (代购): compra por encomenda, frete do exterior, duty-free"><input type="checkbox" data-flag="so_daigou" />🛍 Só daigou 代购</label>
+          <label class="tr-toggle" title="Traduz os títulos dos anúncios do chinês para o português"><input type="checkbox" id="auto-translate" checked />Traduzir anúncios (PT)</label>
+        </div>
+      </div>
+
+      <div id="status" class="status" hidden></div>
+      <div id="grid" class="grid" aria-live="polite"></div>
+      <div id="pagination" class="pagination" hidden></div>
+      <div class="more"><button id="load-more" class="btn btn-line" hidden>Carregar mais</button></div>
+    </section>
+
+    <footer class="foot">
+      Ferramenta local e independente, sem vínculo com Xianyu/Goofish ou CSSBuy.
+      Valores em reais são estimativas. <span id="rate-note"></span>
+    </footer>
+  </main>
+
+  <aside class="sidebar" aria-label="Atalhos">
+    <button data-open="paste"><b>⎘</b>Colar link</button>
+    <button data-open="list"><b>♡</b>Lista</button>
+    <button data-open="calc"><b>¥</b>Calcular</button>
+    <button data-open="guide"><b>?</b>Ajuda</button>
+    <button data-open="top"><b>↑</b>Topo</button>
+  </aside>
+
+  <div id="modal" class="modal" hidden>
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <button class="modal-close" data-close aria-label="Fechar">×</button>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="compare-bar" class="compare-bar" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

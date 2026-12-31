@@ -1,0 +1,2532 @@
+/* Goofish BR — frontend */
+(() => {
+  "use strict";
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+  const LIST_KEY = "goofish_br_list_v2";
+  const OLD_HISTORY_KEY = "goofish_br_history_v1";
+  const RECENT_KEY = "goofish_br_recent_v1";
+  const CALC_KEY = "goofish_br_calc_v1";
+  const PREF_KEY = "goofish_br_copy_v1";
+  const PAGE_KEY = "goofish_br_page_size_v1";
+  const TR_PREF_KEY = "goofish_br_auto_translate_v1";
+  const TR_CACHE_KEY = "goofish_br_tr_cache_v1";
+  const VARIANT_KEY = "goofish_br_variants_v1";
+  const COMPARE_KEY = "goofish_br_compare_v1";
+  const HIST_KEY = "goofish_br_price_hist_v1";
+  const WATCH_CFG_KEY = "goofish_br_watch_cfg_v1";
+  const SEEN_KEY = "goofish_br_alert_seen_v1";
+  const PAGE_SIZES = [12, 24, 36, 48];
+
+  const HOT = ["iPhone 15", "iPad", "MacBook Air", "索尼相机", "Switch OLED", "RTX 3060", "daigou"];
+  const CATEGORIES = [
+    ["📱", [["Celulares", "手机"], ["Tablets", "平板电脑"]]],
+    ["💻", [["Notebooks", "笔记本电脑"], ["Placas", "显卡"]]],
+    ["📷", [["Câmeras", "相机"], ["Lentes", "镜头"]]],
+    ["🎮", [["Games", "游戏机"], ["Controles", "手柄"]]],
+    ["🎧", [["Fones", "耳机"], ["Caixas", "音箱"]]],
+    ["⌚", [["Relógios", "手表"], ["Smartwatch", "智能手表"]]],
+    ["👟", [["Tênis", "运动鞋"], ["Mochilas", "双肩包"]]],
+    ["🧸", [["Colecionáveis", "手办"], ["LEGO", "乐高"]]],
+    ["🎸", [["Instrumentos", "乐器"], ["Drones", "无人机"]]],
+    ["🔧", [["Ferramentas", "工具"], ["Peças", "配件"]]],
+    ["🛍", [["Daigou 代购", "daigou"], ["Hong Kong 代购", "香港 代购"], ["Macau 代购", "澳门 代购"], ["EUA 代购", "美国 代购"]]],
+  ];
+  const TABS = [
+    { id: "feed", label: "♥ Pra você" },
+    { id: "cel", label: "Celulares Global", q: "手机", global: true },
+    { id: "note", label: "Notebooks", q: "笔记本电脑" },
+    { id: "cam", label: "Câmeras", q: "相机" },
+    { id: "game", label: "Games", q: "游戏机" },
+    { id: "fone", label: "Fones", q: "蓝牙耳机" },
+    { id: "watch", label: "Relógios", q: "手表" },
+    { id: "daigou", label: "🛍 Daigou", q: "daigou" },
+  ];
+  const QUESTIONS = [
+    ["请问商品还在吗？", "Ainda está disponível?"],
+    ["请实拍开机和外观的照片或视频。", "Peça fotos/vídeo reais do aparelho ligado"],
+    ["有没有拆修、换屏或进水？", "Já foi aberto, trocou tela ou pegou água?"],
+    ["是否有ID锁、监管锁或卡贴？请确认无锁。", "Tem trava de conta, MDM ou de operadora?"],
+    ["请确认具体型号和版本（国行/港版/国际版）。", "Qual o modelo e a versão exatos?"],
+    ["电池健康度是多少？", "Qual a saúde da bateria?"],
+    ["配件和包装盒齐全吗？", "Vem com caixa e acessórios?"],
+    ["价格是实价吗？不是定金吧？", "O preço é o real, e não um sinal?"],
+    ["是海外直邮还是国内现货？大概多久能发货？", "É envio do exterior ou estoque na China? Qual o prazo?"],
+  ];
+  const DEFAULT_FILTERS = () => ({
+    sort: "relevance", published: 0, min: "", max: "", cond: "", global: false,
+    quick: [], ocultar_iscas: true, sem_alertas: false, similares: false, so_daigou: false, capacidade: "",
+  });
+
+  const state = {
+    view: "home",
+    tab: "feed",
+    query: "",
+    filters: DEFAULT_FILTERS(),
+    items: [],
+    page: 1,
+    hasMore: false,
+    req: 0,
+    cnyBrl: null,
+    usdBrl: null,
+    logged: false,
+    terms: [],
+    pageSize: 24,
+    autoTranslate: true,
+  };
+  const pool = new Map();
+  let modalItemId = null;
+  let selectedVariant = null;
+  let compareIds = [];
+  let compareCurrent = [];
+  let medianPrice = 0;
+  let pendingVariant = null;
+
+  const els = {
+    q: $("#q"), suggest: $("#suggest"), hot: $("#hot-words"), home: $("#home"),
+    tabs: $("#tabs"), filters: $("#filters"), title: $("#result-title"), meta: $("#result-meta"),
+    status: $("#status"), grid: $("#grid"), more: $("#load-more"), modal: $("#modal"),
+    body: $("#modal-body"), toast: $("#toast"), notice: $("#notice"),
+    min: $("#min"), max: $("#max"), count: $("#list-count"), rateNote: $("#rate-note"),
+    pageSize: $("#page-size"), autoTranslate: $("#auto-translate"), pagination: $("#pagination"),
+  };
+
+  /* ---------- utilitarios ---------- */
+  const esc = (s) =>
+    String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const httpsUrl = (u) => String(u || "").replace(/^http:\/\//i, "https://");
+  // Imagens passam pelo proxy local (mesma origem), com miniatura redimensionada pelo CDN:
+  // resolve bloqueio de img.alicdn.com no navegador e reduz muito o tamanho baixado.
+  const imgUrl = (u, w = 480) => (u ? `/api/img?u=${encodeURIComponent(httpsUrl(u))}&w=${w}` : "");
+  const cssbuyUrl = (id) => `https://www.cssbuy.com/item-xianyu-${encodeURIComponent(id)}.html`;
+  const goofishUrl = (id) => `https://www.goofish.com/item?id=${encodeURIComponent(id)}`;
+  const num = (v) => {
+    const n = parseFloat(String(v ?? "").replace(",", "."));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const brl = (v) => Number(v || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+  const cny = (v) => Number(v || 0).toLocaleString("pt-BR", { maximumFractionDigits: 2 });
+  const toBrl = (priceCny) => (state.cnyBrl ? brl(priceCny * state.cnyBrl) : "");
+  function normCap(s) {
+    return String(s || "").toUpperCase().replace(/\s+/g, "").replace("TB", "T").replace("GB", "G");
+  }
+  function capsDoRotulo(rotulo) {
+    const out = [];
+    for (const m of String(rotulo || "").matchAll(/\d+\s*(?:TB|GB|T|G)/gi)) out.push(normCap(m[0]));
+    for (const p of String(rotulo || "").split("+")) if (/\d/.test(p)) out.push(normCap(p));
+    return out;
+  }
+  function precoDaCapacidade(it, cap) {
+    if (!cap) return null;
+    const alvo = normCap(cap);
+    for (const v of it.versoes || []) {
+      if (capsDoRotulo(v.rotulo).includes(alvo) && v.preco != null) return Number(v.preco);
+    }
+    return null;
+  }
+  function precoExibicao(it) {
+    const pv = precoDaCapacidade(it, state.filters.capacidade);
+    return pv != null ? pv : Number(it.preco_cny || 0);
+  }
+  const cleanTitle = (t) =>
+    String(t || "").replace(/^#+[^#]{0,24}?#+\s*/g, "").replace(/^#+\s*/g, "").replace(/\s+/g, " ").trim();
+
+  function load(key, fallback) {
+    try {
+      const v = JSON.parse(localStorage.getItem(key));
+      return v ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  function save(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {}
+  }
+
+  let toastTimer = null;
+  function toast(msg) {
+    els.toast.textContent = msg;
+    els.toast.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => els.toast.classList.remove("show"), 2400);
+  }
+
+  async function copyText(text, okMsg) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.cssText = "position:fixed;opacity:0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        ta.remove();
+        if (!ok) throw new Error("copy");
+      }
+      toast(okMsg || "Copiado!");
+    } catch {
+      window.prompt("Copie manualmente:", text);
+    }
+  }
+
+  const copyFormat = () => load(PREF_KEY, "cssbuy");
+  function textFor(id, format = copyFormat()) {
+    if (format === "goofish") return goofishUrl(id);
+    if (format === "id") return String(id);
+    return cssbuyUrl(id);
+  }
+  const FORMAT_NAME = { cssbuy: "Link do CSSBuy", goofish: "Link do Goofish", id: "Código" };
+  function copyItem(id, format = copyFormat()) {
+    copyText(textFor(id, format), `${FORMAT_NAME[format]} copiado!`);
+  }
+
+  async function api(path, params) {
+    const qs = params ? "?" + new URLSearchParams(params).toString() : "";
+    const res = await fetch(path + qs);
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      throw new Error(`Resposta inválida do servidor (HTTP ${res.status})`);
+    }
+    if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  /* ---------- Tradução automática ZH -> PT (com cache) ---------- */
+  let trCache = null;
+  function hashStr(s) {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  }
+  function trStore() {
+    if (!trCache) trCache = load(TR_CACHE_KEY, {});
+    if (!trCache || typeof trCache !== "object") trCache = {};
+    return trCache;
+  }
+  function trSaveStore() {
+    const c = trStore();
+    const keys = Object.keys(c);
+    if (keys.length > 700) for (const k of keys.slice(0, keys.length - 700)) delete c[k];
+    save(TR_CACHE_KEY, c);
+  }
+  const trKey = (text, de, para) => `${de}>${para}:${hashStr(text)}`;
+  function trGet(text, de = "zh-CN", para = "pt") {
+    return trStore()[trKey(text, de, para)] || null;
+  }
+  function trSet(text, value, de = "zh-CN", para = "pt") {
+    if (!value) return;
+    trStore()[trKey(text, de, para)] = value;
+    trSaveStore();
+  }
+
+  async function translateBatch(texts, de = "zh-CN", para = "pt") {
+    const list = (texts || []).map((t) => String(t ?? ""));
+    if (!list.length) return [];
+    const out = new Array(list.length).fill("");
+    const missing = [];
+    list.forEach((t, i) => {
+      if (!t.trim()) {
+        out[i] = t;
+        return;
+      }
+      const hit = trGet(t, de, para);
+      if (hit) out[i] = hit;
+      else missing.push({ i, t });
+    });
+    const chunks = [];
+    for (let i = 0; i < missing.length; i += 20) chunks.push(missing.slice(i, i + 20));
+    if (chunks.length) {
+      // busca os lotes em paralelo para nao somar o tempo de cada um
+      const respostas = await Promise.all(
+        chunks.map(async (chunk) => {
+          try {
+            const res = await fetch("/api/translate", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ textos: chunk.map((x) => x.t), de, para }),
+            });
+            const data = await res.json().catch(() => null);
+            return { chunk, data, ok: res.ok && data && !data.error };
+          } catch {
+            return { chunk, data: null, ok: false };
+          }
+        })
+      );
+      for (const { chunk, data, ok } of respostas) {
+        if (!ok) continue;
+        (data.traducoes || []).forEach((tr, j) => {
+          const m = chunk[j];
+          if (!m) return;
+          out[m.i] = tr || m.t;
+          if (tr) trSet(m.t, tr, de, para);
+        });
+      }
+    }
+    return out;
+  }
+
+  function applyCardTranslation(card, el, it, tr) {
+    if (!el.dataset.orig) el.dataset.orig = el.innerHTML;
+    delete el.dataset.trPending;
+    el.classList.add("translated");
+    el.title = cleanTitle(it.titulo);
+    el.innerHTML = esc(tr);
+    card.dataset.translated = "1";
+  }
+
+  async function translateCards(root = document) {
+    if (!state.autoTranslate) return;
+    const cards = $$(".card[data-id]", root);
+    const need = [];
+    for (const card of cards) {
+      const id = card.dataset.id;
+      const it = pool.get(id);
+      const el = $(".card-title", card);
+      if (!it || !el) continue;
+      if (card.dataset.translated === "1" && el.dataset.orig) continue;
+      const text = cleanTitle(it.titulo);
+      if (!text) continue;
+      const hit = trGet(text);
+      if (hit) {
+        applyCardTranslation(card, el, it, hit);
+        continue;
+      }
+      if (el.dataset.trPending) continue;
+      el.dataset.trPending = "1";
+      need.push({ card, el, it, text });
+    }
+    if (!need.length) return;
+    const uniq = [...new Set(need.map((x) => x.text))];
+    try {
+      const translated = await translateBatch(uniq);
+      const map = new Map(uniq.map((t, i) => [t, translated[i]]));
+      for (const item of need) {
+        const tr = map.get(item.text);
+        if (tr && tr !== item.text) applyCardTranslation(item.card, item.el, item.it, tr);
+        else delete item.el.dataset.trPending;
+      }
+    } catch {
+      for (const item of need) delete item.el.dataset.trPending;
+    }
+  }
+
+  function restoreCardTranslations(root = document) {
+    $$(".card-title.translated", root).forEach((el) => {
+      if (el.dataset.orig) el.innerHTML = el.dataset.orig;
+      delete el.dataset.orig;
+      delete el.dataset.trPending;
+      el.classList.remove("translated");
+      el.removeAttribute("title");
+      const card = el.closest(".card");
+      if (card) delete card.dataset.translated;
+    });
+  }
+
+  /* ---------- minha lista ---------- */
+  function getList() {
+    let list = load(LIST_KEY, null);
+    if (!Array.isArray(list)) {
+      list = load(OLD_HISTORY_KEY, []); // itens copiados da versao anterior
+      if (!Array.isArray(list)) list = [];
+    }
+    return list;
+  }
+  const inList = (id) => getList().some((x) => x.id === id);
+  function setList(list) {
+    save(LIST_KEY, list.slice(0, 200));
+    renderCount();
+    syncWatchlistSoon();
+  }
+  function toggleList(it) {
+    const list = getList();
+    const has = list.some((x) => x.id === it.id);
+    if (has) setList(list.filter((x) => x.id !== it.id));
+    else {
+      const { id, titulo, descricao, preco_cny, imagem, loja, condicao, alertas, destaques, frete_gratis, daigou, daigou_origem, versoes } = it;
+      setList([{ id, titulo, descricao, preco_cny, imagem, loja, condicao, alertas, destaques, frete_gratis, daigou, daigou_origem, versoes }, ...list]);
+    }
+    $$(`[data-act="save"][data-id="${CSS.escape(it.id)}"]`).forEach((b) => {
+      b.classList.toggle("on", !has);
+      if (b.dataset.text) b.textContent = !has ? "♥ Salvo" : "♡ Salvar";
+      else b.textContent = !has ? "♥" : "♡";
+    });
+    toast(has ? "Removido da lista" : "Salvo na sua lista");
+  }
+  function renderCount() {
+    const n = getList().length;
+    els.count.hidden = !n;
+    els.count.textContent = n > 99 ? "99+" : String(n);
+  }
+  const findItem = (id) => pool.get(id) || getList().find((x) => x.id === id) || null;
+
+  /* ---------- cards ---------- */
+  function highlight(text) {
+    const safe = esc(text);
+    const terms = state.view === "search" ? state.terms.filter((t) => String(t).length >= 2) : [];
+    if (!terms.length) return safe;
+    const re = new RegExp(
+      "(" + terms.sort((a, b) => b.length - a.length).map((t) => esc(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")(?![^&;]{0,6};)",
+      "gi"
+    );
+    return safe.replace(re, "<mark>$1</mark>");
+  }
+
+  const condLabel = (c) => {
+    if (!c) return "";
+    const m = String(c).match(/^(\d+)\s*新$/);
+    return m ? `${m[1]}% novo` : c;
+  };
+
+  function tagsHtml(it, limit = 4) {
+    const tags = [];
+    for (const a of it.alertas || []) tags.push(`<span class="tag tag-${esc(a.nivel)}">⚠ ${esc(a.texto)}</span>`);
+    if (it.condicao) tags.push(`<span class="tag tag-good">${esc(condLabel(it.condicao))}</span>`);
+    for (const v of it.versoes || []) {
+      if (tags.length >= limit - 1) break;
+      const mesmoBase = it.preco_cny && v.preco != null && Math.abs(Number(v.preco) - Number(it.preco_cny)) < 0.01;
+      if (mesmoBase) continue;
+      tags.push(`<span class="tag tag-ver">${esc(v.rotulo)}${v.preco != null ? ` ¥${cny(v.preco)}` : ""}</span>`);
+    }
+    if (it.daigou) tags.push(`<span class="tag tag-daigou">🛍 Daigou${it.daigou_origem ? " · " + esc(it.daigou_origem) : ""}</span>`);
+    for (const d of it.destaques || []) tags.push(`<span class="tag">${esc(d)}</span>`);
+    return tags.slice(0, limit).join("");
+  }
+
+  function mediaHtml(it) {
+    return it.imagem
+      ? `<img src="${esc(imgUrl(it.imagem, 480))}" alt="" loading="lazy" decoding="async" />`
+      : `<div class="ph">🐟</div>`;
+  }
+
+  function cardHtml(it) {
+    const seller = it.loja || "Vendedor";
+    const avatar = it.avatar_vendedor
+      ? `<img src="${esc(imgUrl(it.avatar_vendedor, 120))}" alt="" loading="lazy" decoding="async" />`
+      : `<span class="avatar">${esc(seller.slice(0, 1).toUpperCase())}</span>`;
+    const saved = inList(it.id);
+    const cmp = compareIds.includes(String(it.id));
+    const preco = precoExibicao(it);
+    const temPreco = it.preco_cny != null || preco > 0;
+    const cap = state.filters.capacidade;
+    const dealPct = medianPrice && preco > 0 && preco < medianPrice * 0.85 ? Math.round((1 - preco / medianPrice) * 100) : 0;
+    return `
+      <article class="card" data-act="open" data-id="${esc(it.id)}" tabindex="0">
+        <div class="card-media">
+          ${mediaHtml(it)}
+          <div class="card-actions">
+            <button type="button" class="grow" data-act="copy" data-id="${esc(it.id)}">Copiar link</button>
+            <a class="grow buy" data-act="buy" href="${esc(cssbuyUrl(it.id))}" target="_blank" rel="noopener">CSSBuy ↗</a>
+            <button type="button" class="heart${saved ? " on" : ""}" data-act="save" data-id="${esc(it.id)}" aria-label="Salvar na lista">${saved ? "♥" : "♡"}</button>
+            <button type="button" class="heart cmp${cmp ? " on" : ""}" data-act="compare" data-id="${esc(it.id)}" title="Comparar" aria-label="Comparar">⚖</button>
+          </div>
+        </div>
+        <div class="card-content">
+          <h3 class="card-title">${it.frete_gratis ? `<span class="badge-free">Frete grátis</span>` : ""}${highlight(cleanTitle(it.titulo))}</h3>
+          <div class="tags">${tagsHtml(it, 3)}</div>
+          <div class="price-row">
+            <span class="price"><small>¥</small>${temPreco ? cny(preco) : "—"}</span>
+            <span class="brl">${temPreco && state.cnyBrl ? "≈ " + toBrl(preco) : ""}</span>
+            ${cap && precoDaCapacidade(it, cap) != null ? `<span class="cap-badge">${esc(cap)}</span>` : ""}
+            ${dealPct ? `<span class="deal-badge">▼ ${dealPct}%</span>` : ""}
+          </div>
+          <div class="seller">${avatar}<span class="name">${esc(seller)}${it.cidade ? " · " + esc(it.cidade) : ""}</span></div>
+        </div>
+      </article>`;
+  }
+
+  const skeletons = (n = 8) =>
+    Array.from({ length: n }, () => `<div class="sk"><div class="shimmer"></div><div class="shimmer"></div><div class="shimmer"></div></div>`).join("");
+
+  function remember(items) {
+    for (const it of items) pool.set(String(it.id), it);
+    return items;
+  }
+
+  function setStatus(html, cls = "") {
+    els.status.hidden = !html;
+    els.status.className = `status ${cls}`;
+    els.status.innerHTML = html || "";
+  }
+
+  /* ---------- navegacao ---------- */
+  function urlFor() {
+    if (state.view !== "search") return location.pathname;
+    const f = state.filters;
+    const p = new URLSearchParams({ q: state.query });
+    if (state.pageSize !== 24) p.set("limite", state.pageSize);
+    if (f.sort !== "relevance") p.set("sort", f.sort);
+    if (f.published) p.set("publicado", f.published);
+    if (f.min) p.set("min", f.min);
+    if (f.max) p.set("max", f.max);
+    if (f.cond) p.set("condicao", f.cond);
+    if (f.capacidade) p.set("capacidade", f.capacidade);
+    if (f.global) p.set("global", "1");
+    if (f.quick.length) p.set("quick", f.quick.join(","));
+    if (!f.ocultar_iscas) p.set("ocultar_iscas", "0");
+    if (f.sem_alertas) p.set("sem_alertas", "1");
+    if (f.similares) p.set("similares", "1");
+    if (f.so_daigou) p.set("so_daigou", "1");
+    return `${location.pathname}?${p}`;
+  }
+
+  function readUrl() {
+    const p = new URLSearchParams(location.search);
+    const f = DEFAULT_FILTERS();
+    f.sort = p.get("sort") || "relevance";
+    f.published = Number(p.get("publicado")) || 0;
+    f.min = p.get("min") || "";
+    f.max = p.get("max") || "";
+    f.cond = p.get("condicao") || "";
+    f.capacidade = ["256GB", "512GB", "1TB", "2TB"].includes(p.get("capacidade") || "") ? p.get("capacidade") : "";
+    f.global = p.get("global") === "1";
+    f.quick = (p.get("quick") || "").split(",").filter(Boolean);
+    f.ocultar_iscas = p.get("ocultar_iscas") !== "0";
+    f.sem_alertas = p.get("sem_alertas") === "1";
+    f.similares = p.get("similares") === "1";
+    f.so_daigou = p.get("so_daigou") === "1";
+    const lim = Number(p.get("limite"));
+    if (PAGE_SIZES.includes(lim)) state.pageSize = lim;
+    if (els.pageSize) els.pageSize.value = String(state.pageSize);
+    state.query = (p.get("q") || "").trim();
+    state.filters = f;
+    state.view = state.query ? "search" : "home";
+  }
+
+  function render() {
+    const searching = state.view === "search";
+    els.home.hidden = searching;
+    els.tabs.hidden = searching;
+    els.filters.hidden = !searching;
+    els.q.value = searching ? state.query : "";
+    document.title = searching ? `${state.query} · 闲鱼 BR` : "闲鱼 BR · Compre na China pelo Brasil";
+    closeSuggest();
+    if (searching) {
+      syncFilters();
+      search(true);
+    } else {
+      loadTab(state.tab);
+    }
+  }
+
+  function goSearch(q, patch) {
+    q = String(q || "").trim();
+    if (!q) return;
+    if (looksLikeLink(q)) return convert(q);
+    addRecent(q);
+    state.view = "search";
+    state.query = q;
+    if (patch) Object.assign(state.filters, patch);
+    history.pushState(null, "", urlFor());
+    closeModal();
+    window.scrollTo(0, 0);
+    render();
+  }
+
+  function goHome() {
+    state.view = "home";
+    state.query = "";
+    state.filters = DEFAULT_FILTERS();
+    history.pushState(null, "", location.pathname);
+    closeModal();
+    window.scrollTo(0, 0);
+    render();
+  }
+
+  function changeFilters(patch) {
+    Object.assign(state.filters, patch);
+    history.replaceState(null, "", urlFor());
+    syncFilters();
+    search(true);
+  }
+
+  /* ---------- home ---------- */
+  function renderTabs() {
+    els.tabs.innerHTML = TABS.map(
+      (t) => `<button type="button" data-tab="${t.id}" class="${t.id === state.tab ? "active" : ""}">${esc(t.label)}</button>`
+    ).join("");
+  }
+
+  async function loadTab(id) {
+    const tab = TABS.find((t) => t.id === id) || TABS[0];
+    state.tab = tab.id;
+    state.terms = [];
+    renderTabs();
+    const my = ++state.req;
+    els.more.hidden = true;
+    setStatus("");
+    const cacheKey = `${tab.id}|${state.pageSize}`;
+    const cached = tabCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < TAB_CACHE_TTL) {
+      const items = remember(cached.data.itens || []);
+      els.grid.innerHTML = items.map(cardHtml).join("");
+      if (els.pagination) els.pagination.hidden = true;
+      if (!items.length) setStatus("Nada por aqui agora. Tente outra aba.", "empty");
+      translateCards();
+      return;
+    }
+    els.grid.innerHTML = skeletons();
+    try {
+      const data = tab.q
+        ? await api("/api/search", {
+            q: tab.q,
+            global: tab.global ? "1" : "0",
+            ocultar_iscas: "1",
+            limit: String(state.pageSize),
+          })
+        : await api("/api/feed");
+      tabCache.set(cacheKey, { ts: Date.now(), data });
+      if (my !== state.req) return;
+      const items = remember(data.itens || []);
+      els.grid.innerHTML = items.map(cardHtml).join("");
+      if (els.pagination) els.pagination.hidden = true;
+      if (els.pageSize) els.pageSize.value = String(state.pageSize);
+      translateCards();
+      if (!items.length) setStatus("Nada por aqui agora. Tente outra aba.", "empty");
+      else if (tab.q) {
+        setStatus(`<button type="button" data-search="${esc(tab.q)}"${tab.global ? ' data-global="1"' : ""}>Ver todos os resultados e filtrar →</button>`);
+      }
+    } catch (e) {
+      if (my !== state.req) return;
+      els.grid.innerHTML = "";
+      setStatus(`Não foi possível carregar: ${esc(e.message)} <button type="button" data-retry>Tentar de novo</button>`, "error");
+    }
+  }
+
+  /* ---------- busca ---------- */
+  function syncFilters() {
+    const f = state.filters;
+    els.min.value = f.min;
+    els.max.value = f.max;
+    $$("[data-quick]").forEach((c) => (c.checked = f.quick.includes(c.dataset.quick)));
+    $$("[data-flag]").forEach((c) => (c.checked = !!f[c.dataset.flag]));
+    const toggle = $("#global-toggle");
+    toggle.classList.toggle("active", f.global);
+    toggle.setAttribute("aria-pressed", String(f.global));
+    $$("[data-sort]").forEach((b) => b.classList.toggle("active", b.dataset.sort === f.sort));
+    $$("[data-cond]").forEach((b) => b.classList.toggle("active", b.dataset.cond === f.cond));
+    $$("[data-published]").forEach((b) => b.classList.toggle("active", Number(b.dataset.published) === f.published));
+    $$("[data-cap]").forEach((b) => b.classList.toggle("active", (b.dataset.cap || "") === f.capacidade));
+
+    const chosen = $(`[data-dropdown="general"] [data-sort="${CSS.escape(f.sort)}"]`);
+    const labels = {
+      general: [!!chosen, chosen ? chosen.textContent : "Relevância"],
+      price: [f.sort === "price" || f.sort === "-price" || f.sort === "deal", f.sort === "price" ? "Menor preço" : f.sort === "-price" ? "Maior preço" : f.sort === "deal" ? "⚡ Oportunidades" : "Preço"],
+      published: [!!f.published, f.published ? `Até ${f.published} dias` : "Publicação"],
+      cond: [!!f.cond, f.cond === "novo" ? "Novo" : f.cond ? `${f.cond}新+` : "Estado"],
+      cap: [!!f.capacidade, f.capacidade || "Capacidade"],
+    };
+    for (const [name, [active, label]] of Object.entries(labels)) {
+      const btn = $(`[data-dropdown="${name}"] > .filter-item`);
+      btn.classList.toggle("active", active);
+      $("[data-label]", btn).textContent = label;
+    }
+  }
+
+  function applyLoginState() {
+    $$("[data-login]").forEach((el) => {
+      const off = !state.logged;
+      if (el.tagName === "LABEL") {
+        el.classList.toggle("disabled", off);
+        $("input", el).disabled = off;
+      } else el.disabled = off;
+      el.title = off ? "Só funciona com login no Goofish (veja “Como comprar”)" : "";
+    });
+    els.notice.hidden = state.logged;
+    if (!state.logged) {
+      els.notice.innerHTML =
+        `Modo sem login: os resultados vêm do Hubbuy, que consulta o Xianyu. Os filtros em cinza precisam de login no Goofish. <button type="button" data-open="login">Como ativar</button>`;
+    }
+  }
+
+  function renderPagination() {
+    const box = els.pagination;
+    if (!box) return;
+    if (state.view !== "search" || !state.items.length) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    box.hidden = false;
+    const cur = state.page;
+    const last = state.hasMore ? cur + 1 : cur;
+    const pages = new Set([1, last, cur]);
+    for (let p = cur - 1; p <= cur + 1; p++) if (p >= 1 && p <= last) pages.add(p);
+    if (state.hasMore) pages.add(cur + 1);
+    const sorted = [...pages].filter((p) => p >= 1).sort((a, b) => a - b);
+    let html = `<button type="button" class="page-btn nav" data-page="${cur - 1}" ${cur <= 1 ? "disabled" : ""}>‹ Anterior</button>`;
+    let prev = 0;
+    for (const p of sorted) {
+      if (p - prev > 1) html += `<span class="page-gap">…</span>`;
+      html += `<button type="button" class="page-btn${p === cur ? " active" : ""}" data-page="${p}">${p}</button>`;
+      prev = p;
+    }
+    html += `<button type="button" class="page-btn nav" data-page="${cur + 1}" ${state.hasMore ? "" : "disabled"}>Próxima ›</button>`;
+    html += `<span class="page-info">Página ${cur} · ${state.items.length} por página</span>`;
+    box.innerHTML = html;
+  }
+
+  const searchCache = new Map();
+  const SEARCH_CACHE_TTL = 90000;
+  const tabCache = new Map();
+  const TAB_CACHE_TTL = 60000;
+
+  function searchParams() {
+    const f = state.filters;
+    return {
+      q: state.query, page: state.page, limit: state.pageSize, sort: f.sort, condicao: f.cond,
+      publicado: f.published, quick: f.quick.join(","), min: f.min, max: f.max,
+      global: f.global ? "1" : "0", ocultar_iscas: f.ocultar_iscas ? "1" : "0",
+      sem_alertas: f.sem_alertas ? "1" : "0", similares: f.similares ? "1" : "0",
+      so_daigou: f.so_daigou ? "1" : "0",
+      capacidade: f.capacidade || "",
+    };
+  }
+
+  function renderSearchData(data, reset, my) {
+    if (data.cny_brl) state.cnyBrl = data.cny_brl;
+    state.terms = data.termos || [];
+    state.items = remember((data.itens || []).slice());
+    state.hasMore = !!data.has_more;
+    const f = state.filters;
+    const precos = state.items.map(precoExibicao).filter((v) => v > 0).sort((a, b) => a - b);
+    medianPrice = precos.length >= 2 ? precos[Math.floor(precos.length / 2)] : 0;
+    if (f.sort === "price" || f.sort === "-price") {
+      const dir = f.sort === "price" ? 1 : -1;
+      state.items.sort((a, b) => dir * (precoExibicao(a) - precoExibicao(b)));
+    } else if (f.sort === "deal" && medianPrice) {
+      state.items.sort((a, b) => {
+        const pa = precoExibicao(a) || 9e9;
+        const pb = precoExibicao(b) || 9e9;
+        return pa / medianPrice - pb / medianPrice;
+      });
+    }
+    els.grid.innerHTML = state.items.map(cardHtml).join("");
+    syncCompareButtons();
+    renderSummary(data, state.items.length, reset);
+    renderPagination();
+    translateCards();
+    if (data.goofish_total == null) {
+      const termoHit = data.consulta_usada || state.query;
+      api("/api/hitnum", { q: termoHit })
+        .then((h) => {
+          if (my !== state.req || !h.total || /no Xianyu/.test(els.meta.textContent)) return;
+          els.meta.textContent += ` · ${Number(h.total).toLocaleString("pt-BR")}${
+            h.total >= 800000 ? "+" : ""
+          } no Xianyu`;
+        })
+        .catch(() => {});
+    }
+  }
+
+  function prefetchNextPage(params, my) {
+    if (!state.hasMore) return;
+    const nextParams = { ...params, page: state.page + 1 };
+    const key = JSON.stringify(nextParams);
+    if (searchCache.has(key)) return;
+    setTimeout(() => {
+      if (my !== state.req) return;
+      api("/api/search", nextParams)
+        .then((data) => {
+          searchCache.set(key, { ts: Date.now(), data });
+          if (searchCache.size > 80) searchCache.delete(searchCache.keys().next().value);
+        })
+        .catch(() => {});
+    }, 900);
+  }
+
+  async function search(reset, opts = {}) {
+    const my = ++state.req;
+    if (reset) {
+      state.page = 1;
+      state.items = [];
+      state.terms = [];
+      els.title.textContent = `“${state.query}”`;
+      els.meta.textContent = "Buscando… a primeira busca de um termo pode levar até 30 s";
+      setStatus("");
+    }
+    const params = searchParams();
+    const key = JSON.stringify(params);
+    const hit = searchCache.get(key);
+    if (hit && !opts.force && Date.now() - hit.ts < SEARCH_CACHE_TTL) {
+      renderSearchData(hit.data, reset, my);
+      prefetchNextPage(params, my);
+      return;
+    }
+    els.grid.innerHTML = skeletons();
+    els.more.hidden = true;
+    if (els.pagination) els.pagination.hidden = true;
+
+    try {
+      const data = await api("/api/search", params);
+      searchCache.set(key, { ts: Date.now(), data });
+      if (searchCache.size > 80) searchCache.delete(searchCache.keys().next().value);
+      if (my !== state.req) return;
+      renderSearchData(data, reset, my);
+      prefetchNextPage(params, my);
+    } catch (e) {
+      if (my !== state.req) return;
+      if (reset) {
+        els.grid.innerHTML = "";
+        els.meta.textContent = "";
+        setStatus(`<b>Não foi possível buscar.</b> ${esc(e.message)} <button type="button" data-retry>Tentar de novo</button>`, "error");
+      } else {
+        toast(e.message);
+        renderPagination();
+      }
+    } finally {
+      if (my === state.req) els.more.hidden = true;
+    }
+  }
+
+  function renderSummary(data, added, reset) {
+    const meta = [`${state.items.length} exibido(s) · página ${state.page}`];
+    const total = Number(data.goofish_total || 0); // o site para de contar em 800 mil
+    if (total) meta.push(`${total.toLocaleString("pt-BR")}${total >= 800000 ? "+" : ""} no Xianyu`);
+    meta.push(data.fonte === "goofish" ? "fonte: Goofish direto" : "fonte: Hubbuy");
+    if (data.consulta_traduzida) meta.push(`buscado em chinês: ${data.consulta_usada}`);
+    els.meta.textContent = meta.join(" · ");
+
+    const notes = [];
+    const hidden = data.ocultados || {};
+    if (data.usou_similares) notes.push("Inclui resultados de variações do termo.");
+    if (data.filtro_global) notes.push("Somente versões internacionais / Hong Kong, conforme o texto do anúncio. Confirme o modelo antes de pagar.");
+    if (hidden.iscas) notes.push(`${hidden.iscas} isca(s) ou aluguel(is) ocultado(s).`);
+    if (hidden.capacidade) notes.push(`${hidden.capacidade} anúncio(s) sem a versão ${state.filters.capacidade}`);
+    if (medianPrice && state.items.length >= 3) notes.push(`Mediana dos preços exibidos: ¥ ${cny(medianPrice)}`);
+    if (data.filtros_ignorados && data.filtros_ignorados.length) notes.push("Alguns filtros só funcionam com login e foram ignorados.");
+    if (data.goofish_erro) notes.push("O Goofish direto falhou (sessão expirada ou verificação). Usando o Hubbuy.");
+
+    if (!state.items.length) {
+      const total = Object.values(hidden).reduce((a, b) => a + b, 0);
+      setStatus(
+        `<p><b>Nenhum anúncio nesta página para “${esc(state.query)}”.</b></p>` +
+          (state.page > 1
+            ? `<p><button type="button" data-page="1">Voltar para a página 1</button></p>`
+            : total
+              ? `<p>${total} anúncio(s) ficaram fora pelos filtros. <button type="button" data-clear>Limpar filtros</button></p>`
+              : `<p>Tente menos palavras, o nome em chinês ou marque “Buscar variações”.</p>`),
+        "empty"
+      );
+    } else {
+      setStatus(notes.map(esc).join(" "));
+    }
+  }
+
+  /* ---------- sugestoes e recentes ---------- */
+  function addRecent(q) {
+    const list = [q, ...load(RECENT_KEY, []).filter((x) => x.toLowerCase() !== q.toLowerCase())].slice(0, 10);
+    save(RECENT_KEY, list);
+    renderHot();
+  }
+  function renderHot() {
+    const recent = load(RECENT_KEY, []).slice(0, 4);
+    const words = [...recent, ...HOT.filter((h) => !recent.includes(h))].slice(0, 7);
+    els.hot.innerHTML = words.map((w) => `<button type="button" data-search="${esc(w)}">${esc(w.slice(0, 18))}</button>`).join("");
+  }
+
+  let suggestTimer = null;
+  let suggestReq = 0;
+  function closeSuggest() {
+    clearTimeout(suggestTimer);
+    suggestReq++;
+    els.suggest.hidden = true;
+  }
+  function showSuggest(rows) {
+    els.suggest.hidden = !rows.length;
+    els.suggest.innerHTML = rows
+      .map(([text, note]) => `<button type="button" data-search="${esc(text)}">${esc(text)}<small>${esc(note)}</small></button>`)
+      .join("");
+  }
+  function onType() {
+    closeSuggest();
+    const q = els.q.value.trim();
+    const recent = load(RECENT_KEY, []).filter((x) => x.toLowerCase().includes(q.toLowerCase()) && x !== q);
+    showSuggest(recent.slice(0, 5).map((t) => [t, "recente"]));
+    if (q.length < 2 || looksLikeLink(q)) return;
+    const my = suggestReq;
+    suggestTimer = setTimeout(async () => {
+      try {
+        const data = await api("/api/suggest", { q });
+        if (my !== suggestReq || document.activeElement !== els.q) return;
+        const extra = (data.sugestoes || []).map((s) => [s.text, "Goofish"]);
+        showSuggest([...recent.slice(0, 3).map((t) => [t, "recente"]), ...extra].slice(0, 8));
+      } catch {}
+    }, 350);
+  }
+
+  /* ---------- modal ---------- */
+  let modalToken = 0;
+  let lastFocused = null;
+  function openModal(html, narrow) {
+    modalToken++;
+    if (els.modal.hidden) lastFocused = document.activeElement;
+    els.body.innerHTML = html;
+    const card = $(".modal-card");
+    card.classList.toggle("narrow", !!narrow);
+    els.modal.hidden = false;
+    card.scrollTop = 0;
+    document.body.style.overflow = "hidden";
+    card.tabIndex = -1;
+    try {
+      card.focus({ preventScroll: true });
+    } catch {}
+    return modalToken;
+  }
+  function closeModal() {
+    modalToken++;
+    closeLightbox();
+    els.modal.hidden = true;
+    els.body.innerHTML = "";
+    document.body.style.overflow = "";
+    if (lastFocused && lastFocused.isConnected) {
+      try {
+        lastFocused.focus({ preventScroll: true });
+      } catch {}
+    }
+    lastFocused = null;
+    modalItemId = null;
+    selectedVariant = null;
+    pendingVariant = null;
+    try {
+      const u = new URL(location.href);
+      if (u.searchParams.has("item")) {
+        u.searchParams.delete("item");
+        u.searchParams.delete("ver");
+        history.replaceState(null, "", u.pathname + u.search + u.hash);
+      }
+    } catch {}
+  }
+
+  /* ---------- calculadora ---------- */
+  const calcDefaults = () => ({ china: 10, taxa: 0, intl: 150, icms: 17, ...load(CALC_KEY, {}) });
+
+  /* Encomenda fora do Remessa Conforme (caso do redirecionador): II de 60% sobre
+     produto + frete, e ICMS calculado "por dentro". */
+  function landedCost({ price, china, taxa, intl, icms }, rate) {
+    const produto = price * rate;
+    const freteChina = china * rate;
+    const agente = ((price + china) * rate * taxa) / 100;
+    const base = produto + freteChina + intl;
+    const ii = base * 0.6;
+    const icmsValor = ((base + ii) / (1 - icms / 100)) * (icms / 100);
+    return { produto, freteChina, agente, intl, ii, icms: icmsValor, total: base + agente + ii + icmsValor };
+  }
+
+  function calcHtml(price, freeShipping) {
+    const d = calcDefaults();
+    const field = (name, label, value) =>
+      `<label>${label}<input type="number" min="0" step="any" data-calc="${name}" value="${esc(value)}" /></label>`;
+    return `
+      <div class="calc" id="calc">
+        <div class="calc-fields">
+          ${field("price", "Preço (¥)", price || "")}
+          ${field("china", "Frete na China (¥)", freeShipping ? 0 : d.china)}
+          ${field("intl", "Frete internacional (R$)", d.intl)}
+          ${field("taxa", "Taxa do agente (%)", d.taxa)}
+          <label>ICMS do seu estado
+            <select data-calc="icms">${[17, 18, 19, 20].map((v) => `<option value="${v}"${v === Number(d.icms) ? " selected" : ""}>${v}%</option>`).join("")}</select>
+          </label>
+        </div>
+        <table id="calc-result"></table>
+        <p class="hint">Estimativa. Frete internacional e taxa do agente são chutes seus: confira no CSSBuy.
+        Considera 60% de Imposto de Importação mais ICMS (compra por redirecionador, fora do Remessa Conforme);
+        a Receita pode arbitrar outro valor. Celular sem homologação da Anatel pode ser retido na chegada.</p>
+      </div>`;
+  }
+
+  function updateCalc(persist) {
+    const box = $("#calc");
+    if (!box) return;
+    const v = {};
+    $$("[data-calc]", box).forEach((i) => (v[i.dataset.calc] = num(i.value)));
+    if (persist) {
+      const d = calcDefaults();
+      const keep = { china: d.china, taxa: v.taxa, intl: v.intl, icms: v.icms };
+      // com frete gratis o campo vem 0: so grava o frete da China quando foi editado
+      if (persist === "china") keep.china = v.china;
+      save(CALC_KEY, keep);
+    }
+    const table = $("#calc-result", box);
+    if (!state.cnyBrl) {
+      table.innerHTML = `<tr><td>Cotação indisponível agora.</td></tr>`;
+      return;
+    }
+    if (!v.price) {
+      table.innerHTML = `<tr><td>Informe o preço em yuan.</td></tr>`;
+      return;
+    }
+    const r = landedCost(v, state.cnyBrl);
+    const rows = [
+      ["Produto", r.produto], ["Frete na China", r.freteChina], ["Frete internacional", r.intl],
+      ["Taxa do agente", r.agente], ["Imposto de Importação (60%)", r.ii], [`ICMS (${v.icms}%)`, r.icms],
+    ];
+    table.innerHTML =
+      rows.map(([l, x]) => `<tr><td>${l}</td><td>${brl(x)}</td></tr>`).join("") +
+      `<tr class="total"><td>Total no Brasil</td><td>${brl(r.total)}</td></tr>`;
+  }
+
+  /* ---------- galeria de fotos + detalhe ---------- */
+  let gallery = { id: null, imgs: [], idx: 0 };
+  let lightboxOpen = false;
+
+  function galleryImgs(it) {
+    const list = Array.isArray(it.imagens) && it.imagens.length ? it.imagens : it.imagem ? [it.imagem] : [];
+    const seen = new Set();
+    return list
+      .map(httpsUrl)
+      .filter((u) => u && !seen.has(u) && seen.add(u));
+  }
+
+  function galleryHtml(it) {
+    const imgs = galleryImgs(it);
+    if (!imgs.length) return `<div class="ph">🐟</div>`;
+    const multi = imgs.length > 1;
+    return `
+      <div class="gallery" data-gallery>
+        <div class="gallery-main">
+          <img data-gallery-main src="${esc(imgUrl(imgs[0], 960))}" alt="" decoding="async" />
+          ${multi ? `<button type="button" class="gallery-nav prev" data-gallery-nav="-1" aria-label="Foto anterior">‹</button>
+          <button type="button" class="gallery-nav next" data-gallery-nav="1" aria-label="Próxima foto">›</button>
+          <span class="gallery-count" data-gallery-count>1/${imgs.length}</span>` : ""}
+          <button type="button" class="gallery-zoom" data-gallery-zoom aria-label="Ampliar foto">⤢</button>
+        </div>
+        ${multi ? `<div class="gallery-thumbs">${imgs
+          .map((u, i) => `<button type="button" class="gallery-thumb${i === 0 ? " active" : ""}" data-gallery-thumb="${i}"><img src="${esc(imgUrl(u, 160))}" alt="" loading="lazy" decoding="async" /></button>`)
+          .join("")}</div>` : ""}
+      </div>`;
+  }
+
+  function initGallery(it) {
+    gallery = { id: String(it.id), imgs: galleryImgs(it), idx: 0 };
+    const note = $("#gallery-note");
+    if (note) {
+      note.hidden = gallery.imgs.length > 1;
+      note.innerHTML =
+        gallery.imgs.length > 1
+          ? ""
+          : `Carregando todas as fotos do anúncio…`;
+    }
+  }
+
+  function setGallery(i) {
+    if (!gallery.imgs.length) return;
+    const n = gallery.imgs.length;
+    gallery.idx = ((i % n) + n) % n;
+    const main = $("[data-gallery-main]");
+    if (main) main.src = imgUrl(gallery.imgs[gallery.idx], 960);
+    const count = $("[data-gallery-count]");
+    if (count) count.textContent = `${gallery.idx + 1}/${n}`;
+    $$("[data-gallery-thumb]").forEach((b) =>
+      b.classList.toggle("active", Number(b.dataset.galleryThumb) === gallery.idx)
+    );
+    // prefetch das vizinhas para a troca ficar instantanea
+    if (!lightboxOpen && n > 1) {
+      for (const d of [-1, 1]) {
+        const im = new Image();
+        im.src = imgUrl(gallery.imgs[(gallery.idx + d + n) % n], 960);
+      }
+    }
+  }
+
+  function openLightbox(i = gallery.idx) {
+    if (!gallery.imgs.length) return;
+    closeLightbox();
+    setGallery(i);
+    const el = document.createElement("div");
+    el.className = "lightbox";
+    el.id = "lightbox";
+    el.innerHTML = `
+      <button type="button" class="lightbox-close" data-lightbox-close aria-label="Fechar">×</button>
+      <button type="button" class="lightbox-nav prev" data-lightbox-nav="-1" aria-label="Foto anterior">‹</button>
+      <img src="${esc(imgUrl(gallery.imgs[gallery.idx], 1600))}" alt="" />
+      <button type="button" class="lightbox-nav next" data-lightbox-nav="1" aria-label="Próxima foto">›</button>
+      <span class="lightbox-count" data-lightbox-count>${gallery.idx + 1}/${gallery.imgs.length}</span>`;
+    document.body.appendChild(el);
+    lightboxOpen = true;
+  }
+
+  function closeLightbox() {
+    const el = $("#lightbox");
+    if (el) el.remove();
+    lightboxOpen = false;
+  }
+
+  function lightboxNav(dir) {
+    setGallery(gallery.idx + dir);
+    const el = $("#lightbox");
+    if (!el) return;
+    $("img", el).src = imgUrl(gallery.imgs[gallery.idx], 1600);
+    $("[data-lightbox-count]", el).textContent = `${gallery.idx + 1}/${gallery.imgs.length}`;
+  }
+
+  const detailPrefetch = new Set();
+  async function prefetchDetail(id) {
+    if (detailPrefetch.has(id)) return;
+    const it = findItem(id);
+    if (!it || it._detalheCarregado) return;
+    detailPrefetch.add(id);
+    try {
+      const data = await api("/api/item", { id });
+      const det = data.item || {};
+      const merged = { ...it, ...det, _detalheCarregado: true };
+      pool.set(String(id), merged);
+    } catch {
+      detailPrefetch.delete(id);
+    }
+  }
+
+  async function loadDetail(it, token, force = false) {
+    if (!it || (it._detalheCarregado && !force)) return;
+    it._detalheCarregado = true;
+    try {
+      const data = await api("/api/item", { id: it.id });
+      if (token !== modalToken) return;
+      const det = data.item || {};
+      const merged = { ...it, ...det };
+      pool.set(String(it.id), merged);
+      if (Array.isArray(det.versoes) && det.versoes.length) renderVariants(merged, token);
+      renderSellerInfo(merged);
+      if (det.imagens && det.imagens.length > gallery.imgs.length) {
+        const media = $(".item-media");
+        if (media) {
+          media.innerHTML = galleryHtml(merged);
+          initGallery(merged);
+        }
+      }
+      const note = $("#gallery-note");
+      if (note && Array.isArray(det.imagens)) {
+        if (det.imagens.length > 1) {
+          note.hidden = true;
+        } else {
+          note.hidden = false;
+          note.innerHTML = `Este anúncio tem apenas 1 foto. <a href="${esc(goofishUrl(it.id))}" target="_blank" rel="noopener">Ver no Goofish ↗</a>`;
+        }
+      }
+      if (det.seller_id) {
+        const link = $("#contact-link");
+        if (link)
+          link.href = `https://www.goofish.com/im?itemId=${encodeURIComponent(it.id)}&peerUserId=${encodeURIComponent(det.seller_id)}`;
+      }
+      if (data.aviso && note) {
+        note.hidden = false;
+        note.textContent = data.aviso;
+      }
+    } catch {
+      it._detalheCarregado = false;
+      const note = $("#gallery-note");
+      if (note) {
+        note.hidden = false;
+        note.innerHTML = `Não foi possível carregar a galeria agora. <button type="button" class="link-btn" data-gallery-retry>Tentar de novo</button>`;
+      }
+    }
+  }
+
+  function variantStore() {
+    const v = load(VARIANT_KEY, {});
+    return v && typeof v === "object" ? v : {};
+  }
+
+  function renderVariants(it, token) {
+    const box = $("#variant-box");
+    const chips = $("#variant-chips");
+    const note = $("#variant-note");
+    if (!box || !chips) return;
+    const versoes = Array.isArray(it.versoes) ? it.versoes.filter((v) => v && v.rotulo) : [];
+    if (!versoes.length) {
+      box.hidden = true;
+      chips.innerHTML = "";
+      if (note) note.textContent = "";
+      const acts = $("#variant-actions");
+      if (acts) acts.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const saved = pendingVariant || variantStore()[String(it.id)];
+    let idx = versoes.findIndex((v) => v.rotulo === saved);
+    if (idx < 0 && saved) {
+      const alvo = normCap(saved);
+      idx = versoes.findIndex((v) => capsDoRotulo(v.rotulo).includes(alvo) || normCap(v.rotulo).includes(alvo));
+    }
+    chips.innerHTML = versoes
+      .map(
+        (v, i) =>
+          `<button type="button" class="variant-chip${i === idx ? " active" : ""}" data-variant-index="${i}">${esc(v.rotulo)}${
+            v.preco != null ? ` <b>¥ ${cny(v.preco)}</b>` : " <small>preço sob consulta</small>"
+          }</button>`
+      )
+      .join("");
+    if (idx >= 0) {
+      selectVariant(idx, { silent: true });
+      if (pendingVariant) pendingVariant = null;
+    } else if (note) note.textContent = "Escolha a versão para atualizar preço, calculadora e recado para o CSSBuy.";
+  }
+
+  function selectVariant(index, opts = {}) {
+    if (!modalItemId) return;
+    const it = findItem(modalItemId);
+    if (!it || !Array.isArray(it.versoes) || !it.versoes[index]) return;
+    const v = it.versoes[index];
+    selectedVariant = v;
+    $$("[data-variant-index]").forEach((b) => b.classList.toggle("active", Number(b.dataset.variantIndex) === index));
+    const preco = v.preco != null ? Number(v.preco) : Number(it.preco_cny || 0);
+    const priceEl = $(".item-info .price");
+    if (priceEl) priceEl.innerHTML = `<small>¥</small>${cny(preco)}`;
+    const brlEl = $(".item-info .brl");
+    if (brlEl && state.cnyBrl) brlEl.textContent = "≈ " + toBrl(preco) + " só o produto";
+    const calcPrice = $('[data-calc="price"]');
+    if (calcPrice) {
+      calcPrice.value = preco;
+      updateCalc(false);
+    }
+    const note = $("#variant-note");
+    if (note) {
+      note.textContent =
+        (v.preco != null
+          ? `Versão selecionada: ${v.rotulo} · ¥ ${cny(v.preco)} (preço citado no texto do anúncio — confirme com o vendedor).`
+          : `Versão selecionada: ${v.rotulo} · preço não informado no texto — pergunte ao vendedor.`) +
+        " O link do CSSBuy é sempre o mesmo do anúncio; a versão vai no recado/observação do pedido.";
+    }
+    const acts = $("#variant-actions");
+    if (acts) {
+      acts.hidden = false;
+      const btn = $("[data-copy-variant]", acts);
+      if (btn) btn.textContent = `Copiar link CSSBuy + recado ${v.rotulo}`;
+    }
+    const phrase = `【版本】要 ${v.rotulo} 版本${v.preco != null ? `（${Number(v.preco)} 元）` : ""}，请确认有货${v.preco == null ? "和价格" : ""}。`;
+    const taNote = $("#note");
+    if (taNote) {
+      const lines = taNote.value.split("\n").filter((l) => l.trim() && !l.trim().startsWith("【版本】"));
+      taNote.value = [phrase, ...lines].join("\n");
+    }
+    const contact = $("#contact-text");
+    if (contact && (!contact.value.trim() || contact.value.startsWith("你好，我要 "))) {
+      contact.value = `你好，我要 ${v.rotulo} 版本${v.preco != null ? `（${Number(v.preco)} 元）` : ""}，请问有现货吗？颜色有哪些？`;
+    }
+    const store = variantStore();
+    store[String(it.id)] = v.rotulo;
+    save(VARIANT_KEY, store);
+    syncWatchlistSoon();
+    if (!opts.silent) toast(`Versão ${v.rotulo} selecionada${v.preco != null ? " · ¥ " + cny(v.preco) : ""} — recado e calculadora atualizados`);
+  }
+
+  function renderSellerInfo(it) {
+    const box = $("#seller-section");
+    if (!box) return;
+    const itens = Array.isArray(it.vendedor_itens) ? it.vendedor_itens : [];
+    const info = it.vendedor_info && typeof it.vendedor_info === "object" ? it.vendedor_info : {};
+    if (!itens.length && !Object.keys(info).length) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const infoBox = $("#seller-info");
+    if (infoBox) {
+      const chips = [];
+      if (info.total_itens) chips.push(`<span class="tag">${esc(info.total_itens)} anúncios</span>`);
+      if (info.vendidos) chips.push(`<span class="tag">${esc(info.vendidos)} vendidos</span>`);
+      if (info.resposta) chips.push(`<span class="tag tag-good">${esc(info.resposta)}% resposta em 24h</span>`);
+      for (const t of info.tags || []) chips.push(`<span class="tag tag-good">${esc(t)}</span>`);
+      infoBox.innerHTML =
+        (it.assinatura || info.assinatura || info.resumo
+          ? `<p class="hint">${esc(info.assinatura || it.assinatura || info.resumo)}</p>`
+          : "") + `<div class="tags">${chips.join("")}</div>`;
+    }
+    if (itens.length) {
+      remember(itens);
+      const row = $("#seller-items");
+      if (row) {
+        row.innerHTML = itens.map(cardHtml).join("");
+        translateCards(row);
+      }
+    }
+  }
+
+  function shareItem(id) {
+    const it = findItem(id) || {};
+    const v = selectedVariant;
+    const preco = v && v.preco != null ? Number(v.preco) : it.preco_cny != null ? Number(it.preco_cny) : null;
+    const url = `${location.origin}${location.pathname}?item=${encodeURIComponent(id)}${
+      v ? `&ver=${encodeURIComponent(v.rotulo)}` : ""
+    }`;
+    const texto = `${cleanTitle(it.titulo || "Anúncio no Xianyu")} — ${
+      preco != null ? "¥" + cny(preco) : "preço a confirmar"
+    }${v ? ` (${v.rotulo})` : ""}`;
+    if (navigator.share) {
+      navigator.share({ title: "Anúncio no Xianyu", text: texto, url }).catch(() => copyText(url, "Link do anúncio copiado!"));
+    } else {
+      copyText(`${texto}
+${url}`, "Link do anúncio copiado!");
+    }
+  }
+
+  async function maybeOpenDeepLink() {
+    const p = new URLSearchParams(location.search);
+    const iid = (p.get("item") || "").trim();
+    const ver = (p.get("ver") || "").trim();
+    if (!iid) return;
+    try {
+      openModal(`<h2>Carregando anúncio…</h2><p class="hint">Buscando fotos, versões e vendedor…</p>`, true);
+      const data = await api("/api/item", { id: iid });
+      const item = { ...(data.item || {}) };
+      item.id = String(item.id || iid);
+      remember([item]);
+      pendingVariant = ver || null;
+      openItem(item);
+    } catch (e) {
+      openModal(`<h2>Anúncio indisponível</h2><p class="hint">${esc(e.message)}</p>`, true);
+    }
+  }
+
+  async function translateModal(it, token) {
+    if (!state.autoTranslate) return;
+    const box = $("#item-desc-pt");
+    if (!box) return;
+    const text = cleanTitle(it.descricao || it.titulo);
+    if (!text) return;
+    const cached = trGet(text);
+    if (cached) {
+      if (token === modalToken) {
+        box.hidden = false;
+        box.textContent = cached;
+      }
+      return;
+    }
+    try {
+      const arr = await translateBatch([text]);
+      const tr = arr && arr[0];
+      if (token === modalToken && tr && tr !== text) {
+        box.hidden = false;
+        box.textContent = tr;
+      }
+    } catch {}
+  }
+
+  async function translateContactMessage(btn) {
+    const ta = $("#contact-text");
+    if (!ta || !ta.value.trim()) return toast("Escreva a mensagem em português primeiro");
+    const old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Traduzindo...";
+    try {
+      const arr = await translateBatch([ta.value.trim()], "pt", "zh-CN");
+      if (arr && arr[0]) {
+        ta.value = arr[0];
+        toast("Mensagem traduzida para chinês — revise antes de enviar");
+      }
+    } catch {
+      toast("Não foi possível traduzir agora");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  }
+
+  function copyAsk(id) {
+    if (!id) return;
+    const ta = $("#contact-text");
+    let pergunta = ta && ta.value.trim() ? ta.value.trim() : "";
+    if (!pergunta) {
+      pergunta = selectedVariant
+        ? `你好，我要 ${selectedVariant.rotulo} 版本${selectedVariant.preco != null ? `（${Number(selectedVariant.preco)} 元）` : ""}，请问有现货吗？颜色有哪些？`
+        : "你好，请问这个商品还在吗？可以发到巴西吗？";
+    }
+    const it = findItem(id) || {};
+    const linhas = [
+      "Olá! Quero comprar este anúncio pelo CSSBuy e preciso que o agente confirme com o vendedor:",
+      `Link do anúncio no CSSBuy: ${cssbuyUrl(id)}`,
+      `Link original (Goofish): ${goofishUrl(id)}`,
+      `Pergunta ao vendedor (em chinês): ${pergunta}`,
+    ];
+    if (selectedVariant) {
+      linhas.push(
+        `Versão desejada: ${selectedVariant.rotulo}${selectedVariant.preco != null ? ` — ¥ ${cny(selectedVariant.preco)}` : ""}`
+      );
+    }
+    if (it.loja) linhas.push(`Vendedor: ${it.loja}`);
+    copyText(linhas.join("\n"), "Link + pergunta copiados! Cole no atendimento ou na observação do pedido do CSSBuy");
+  }
+
+  async function sendMessage(btn) {
+    const ta = $("#contact-text");
+    const hint = $("#contact-hint");
+    const id = btn.dataset.id;
+    const texto = ta ? ta.value.trim() : "";
+    if (!texto) return toast("Escreva a mensagem primeiro");
+    const it = findItem(id) || {};
+    const old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Enviando...";
+    try {
+      const res = await fetch("/api/message", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, seller_id: it.seller_id || "", texto }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        toast("Mensagem enviada ao vendedor!");
+        if (ta) ta.value = "";
+        if (hint) hint.textContent = "Mensagem enviada pelo Goofish.";
+      } else if (data.error === "login_required") {
+        if (hint) hint.textContent = data.detail || "Faça login com node goofish_login.js para enviar pelo app.";
+        toast("Envio automático precisa de login — use “Abrir conversa”");
+      } else {
+        if (hint) hint.textContent = data.detail || data.error || "Falha ao enviar";
+        toast(data.error || "Falha ao enviar");
+      }
+    } catch {
+      toast("Erro de conexão ao enviar");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  }
+
+  /* ---------- anuncio ---------- */
+  function openItem(it) {
+    if (!it) return;
+    pool.set(String(it.id), it);
+    const id = String(it.id);
+    modalItemId = id;
+    selectedVariant = null;
+    const title = cleanTitle(it.descricao || it.titulo);
+    const alerts = it.alertas || [];
+    const grave = alerts.some((a) => a.nivel !== "atencao");
+    const saved = inList(id);
+    const translate = `https://translate.google.com/?sl=zh-CN&tl=pt&op=translate&text=${encodeURIComponent(title)}`;
+
+    const token = openModal(`
+      <div class="item-grid">
+        <div class="item-media-col">
+          <div class="item-media gallery-box">${galleryHtml(it)}</div>
+          <div class="gallery-note" id="gallery-note" hidden></div>
+        </div>
+        <div class="item-info">
+          <div class="price-row">
+            <span class="price"><small>¥</small>${cny(it.preco_cny)}</span>
+            <span class="brl">${state.cnyBrl ? "≈ " + toBrl(it.preco_cny) + " só o produto" : ""}</span>
+          </div>
+          <div class="variant-box" id="variant-box" hidden>
+            <span class="variant-label">Versão / capacidade</span>
+            <div class="variant-chips" id="variant-chips"></div>
+            <div class="variant-note" id="variant-note"></div>
+            <div class="variant-actions" id="variant-actions" hidden>
+              <button type="button" class="btn btn-yellow btn-sm" data-copy-variant>Copiar link CSSBuy + recado</button>
+            </div>
+          </div>
+          <div class="seller"><span class="avatar">${esc((it.loja || "?").slice(0, 1).toUpperCase())}</span><span class="name">${esc(it.loja || "Vendedor não informado")}${it.cidade ? " · " + esc(it.cidade) : ""}</span></div>
+          <div class="item-desc">${esc(title)}</div>
+          <div class="item-desc-pt" id="item-desc-pt" hidden></div>
+          <div class="tags">${tagsHtml({ condicao: it.condicao, destaques: it.destaques }, 10)}${it.frete_gratis ? `<span class="tag tag-good">Frete grátis na China</span>` : ""}</div>
+          ${alerts.length ? `<div class="alert-box${grave ? " grave" : ""}"><b>⚠ Atenção:</b> ${alerts.map((a) => esc(a.texto)).join(" · ")}. Pergunte antes de pagar.</div>` : ""}
+          <div class="buy-row">
+            <a class="btn btn-yellow" href="${esc(cssbuyUrl(id))}" target="_blank" rel="noopener">Comprar no CSSBuy ↗</a>
+            <button type="button" class="btn btn-dark${saved ? " on" : ""}" data-act="save" data-id="${esc(id)}" data-text="1">${saved ? "♥ Salvo" : "♡ Salvar"}</button>
+          </div>
+          <div class="copy-row">
+            <button type="button" class="btn btn-soft btn-sm" data-act="copy" data-id="${esc(id)}" data-format="cssbuy">Copiar link CSSBuy</button>
+            <button type="button" class="btn btn-soft btn-sm" data-act="copy" data-id="${esc(id)}" data-format="goofish">Copiar link Goofish</button>
+            <button type="button" class="btn btn-soft btn-sm" data-act="copy" data-id="${esc(id)}" data-format="id">Copiar código</button>
+            <button type="button" class="btn btn-soft btn-sm" data-copy-pt>Copiar título em PT</button>
+            <button type="button" class="btn btn-soft btn-sm" data-toggle-desc title="Alterna entre chinês original e tradução">Ver só PT</button>
+            <button type="button" class="btn btn-soft btn-sm" data-act="compare" data-id="${esc(id)}">⚖ Comparar</button>
+            <button type="button" class="btn btn-soft btn-sm" data-share-item>Compartilhar</button>
+            <a class="btn btn-soft btn-sm" href="${esc(goofishUrl(id))}" target="_blank" rel="noopener">Ver no Goofish ↗</a>
+            <a class="btn btn-soft btn-sm" href="${esc(translate)}" target="_blank" rel="noopener">Traduzir ↗</a>
+          </div>
+          <div class="contact-wrap">
+            <button type="button" class="btn btn-soft btn-sm" data-contact-toggle>💬 Falar com vendedor</button>
+            <div class="contact-panel" id="contact-panel" hidden>
+              <div class="contact-quick">
+                <button type="button" class="tag" data-contact-template="你好，请问这个商品还在吗？">Ainda está disponível?</button>
+                <button type="button" class="tag" data-contact-template="你好，可以小刀吗？">Aceita proposta?</button>
+                <button type="button" class="tag" data-contact-template="请问可以包邮吗？">Tem frete grátis?</button>
+              </div>
+              <textarea id="contact-text" maxlength="500" placeholder="Mensagem para o vendedor (em chinês o vendedor entende melhor)..."></textarea>
+              <div class="contact-actions">
+                <button type="button" class="btn btn-yellow btn-sm" data-copy-ask data-id="${esc(id)}" title="Copia o link do anúncio + sua pergunta em chinês para colar no atendimento/observação do CSSBuy">📋 Copiar pergunta p/ CSSBuy</button>
+                ${state.logged ? `<button type="button" class="btn btn-soft btn-sm" data-contact-send data-id="${esc(id)}">Enviar pelo Goofish</button>` : ""}
+                <button type="button" class="btn btn-soft btn-sm" data-contact-translate title="Traduz sua mensagem em português para chinês">PT → 中文</button>
+                <a class="btn btn-soft btn-sm" id="contact-link" href="${esc(
+                  it.seller_id
+                    ? `https://www.goofish.com/im?itemId=${encodeURIComponent(id)}&peerUserId=${encodeURIComponent(it.seller_id)}`
+                    : goofishUrl(id)
+                )}" target="_blank" rel="noopener">Abrir no Goofish ↗</a>
+              </div>
+              <p class="hint" id="contact-hint">${
+                state.logged
+                  ? "Com login, dá para enviar direto pelo Goofish ou abrir a conversa. O botão do CSSBuy também funciona."
+                  : "Sem conta no Xianyu: escreva a pergunta (ou use um atalho), clique em <b>PT → 中文</b> se precisar e use <b>Copiar pergunta p/ CSSBuy</b>. O CSSBuy (Buy For Me, atendimento ou observação do pedido) fala com o vendedor em chinês por você."
+              }</p>
+            </div>
+          </div>
+          <div class="link-box">Para colar na busca do CSSBuy: <code>${esc(goofishUrl(id))}</code></div>
+        </div>
+      </div>
+      <div id="seller-section" hidden>
+        <h3>Mais anúncios deste vendedor</h3>
+        <div class="seller-info" id="seller-info"></div>
+        <div id="seller-items" class="similar-row"></div>
+      </div>
+      <h3>Quanto chega no Brasil</h3>
+      ${calcHtml(it.preco_cny, it.frete_gratis)}
+      <h3>Recado para o agente (em chinês)</h3>
+      <div class="questions">
+        ${QUESTIONS.map(([zh, pt], i) => `<label><input type="checkbox" data-question="${i}" />${esc(pt)}</label>`).join("")}
+        <textarea id="note" placeholder="Marque as perguntas. O texto em chinês aparece aqui para você colar na observação do pedido no CSSBuy." aria-label="Recado em chinês"></textarea>
+        <button type="button" class="btn btn-soft btn-sm" data-copy-note>Copiar recado</button>
+      </div>
+      <h3>Similares</h3>
+      <div id="similar"><p class="hint">Procurando anúncios parecidos…</p><div class="similar-row">${skeletons(4)}</div></div>`);
+    updateCalc(false);
+    renderVariants(it, token);
+    renderSellerInfo(it);
+    initGallery(it);
+    loadDetail(it, token);
+    loadSimilar(it, token);
+    translateModal(it, token);
+  }
+
+  const similarCache = new Map();
+  async function loadSimilar(it, token) {
+    const id = String(it.id);
+    try {
+      let data = similarCache.get(id);
+      if (!data) {
+        data = await api("/api/similar", {
+          id, title: it.descricao || it.titulo || "", price: it.preco_cny || 0, limit: 36,
+        });
+        if (data.itens.length) similarCache.set(id, data);
+      }
+      if (token !== modalToken) return;
+      const items = remember(data.itens || []);
+      const source = data.fonte === "goofish" ? "recomendação oficial do Goofish" : "busca por variações do modelo";
+      $("#similar").innerHTML = items.length
+        ? `<p class="hint">${items.length} anúncios · ${source}</p><div class="similar-row">${items.map(cardHtml).join("")}</div>`
+        : `<p class="hint">Nenhum anúncio parecido encontrado.</p>`;
+      translateCards($("#similar"));
+    } catch (e) {
+      if (token !== modalToken) return;
+      $("#similar").innerHTML = `<p class="hint">Não foi possível carregar: ${esc(e.message)}</p><button type="button" class="btn btn-soft btn-sm" data-similar-retry="${esc(id)}">Tentar de novo</button>`;
+    }
+  }
+
+  /* ---------- colar link ---------- */
+  function looksLikeLink(text) {
+    return /https?:\/\/|fleamarket:|goofish\.com|cssbuy\.com|tb\.cn\//i.test(text) || /^\s*\d{11,20}\s*$/.test(text);
+  }
+
+  function openPaste(value = "", message = "") {
+    openModal(
+      `<h2>Colar link ou código</h2>
+       <form class="paste-big" data-paste-form>
+         <input type="text" value="${esc(value)}" placeholder="Link do Goofish, do app (m.tb.cn), do CSSBuy ou código" aria-label="Link ou código" />
+         <button type="submit">Converter</button>
+       </form>
+       <p class="hint">${esc(message || "No app do Xianyu use Compartilhar → Copiar link e cole o texto inteiro aqui.")}</p>`,
+      true
+    );
+    $("[data-paste-form] input").focus();
+  }
+
+  async function convert(text) {
+    closeSuggest();
+    const token = openModal(`<h2>Lendo o link…</h2>`, true);
+    try {
+      const data = await api("/api/link", { texto: text });
+      if (token !== modalToken) return;
+      const id = data.id;
+      if (data.item) return openItem(data.item);
+      openModal(
+        `<h2>Pronto para o CSSBuy</h2>
+         <p>Código do anúncio: <code>${esc(id)}</code></p>
+         <div class="buy-row">
+           <a class="btn btn-yellow" href="${esc(data.url_cssbuy)}" target="_blank" rel="noopener">Comprar no CSSBuy ↗</a>
+           <a class="btn btn-soft" href="${esc(data.url_goofish)}" target="_blank" rel="noopener">Ver no Goofish ↗</a>
+         </div>
+         <div class="copy-row">
+           <button type="button" class="btn btn-soft btn-sm" data-act="copy" data-id="${esc(id)}" data-format="cssbuy">Copiar link CSSBuy</button>
+           <button type="button" class="btn btn-soft btn-sm" data-act="copy" data-id="${esc(id)}" data-format="goofish">Copiar link Goofish</button>
+           <button type="button" class="btn btn-soft btn-sm" data-act="copy" data-id="${esc(id)}" data-format="id">Copiar código</button>
+         </div>
+         <h3>Quanto chega no Brasil</h3>${calcHtml("", false)}`,
+        true
+      );
+      updateCalc(false);
+    } catch (e) {
+      if (token !== modalToken) return;
+      openPaste(text, e.message);
+    }
+  }
+
+  /* ---------- lista, calculadora, ajuda ---------- */
+  /* ---------- comparador ---------- */
+  function syncCompareButtons() {
+    $$("[data-act='compare']").forEach((b) => {
+      const on = compareIds.includes(String(b.dataset.id));
+      b.classList.toggle("on", on);
+      if (b.classList.contains("btn")) b.textContent = on ? "⚖ Na comparação" : "⚖ Comparar";
+    });
+  }
+
+  function toggleCompare(id) {
+    id = String(id || "");
+    if (!id) return;
+    const idx = compareIds.indexOf(id);
+    if (idx >= 0) compareIds.splice(idx, 1);
+    else {
+      if (compareIds.length >= 4) return toast("Máximo de 4 anúncios no comparador");
+      if (!findItem(id) && !pool.get(id)) return;
+      compareIds.push(id);
+    }
+    save(COMPARE_KEY, compareIds);
+    syncCompareButtons();
+    renderCompareBar();
+    toast(idx >= 0 ? "Removido da comparação" : "Adicionado à comparação");
+  }
+
+  function renderCompareBar() {
+    const bar = $("#compare-bar");
+    if (!bar) return;
+    if (!compareIds.length) {
+      bar.hidden = true;
+      bar.innerHTML = "";
+      return;
+    }
+    bar.hidden = false;
+    bar.innerHTML = `<span>⚖ Comparar (${compareIds.length})</span>
+      <button type="button" class="btn btn-yellow btn-sm" data-open-compare>Abrir comparador</button>
+      <button type="button" class="btn btn-soft btn-sm" data-clear-compare>Limpar</button>`;
+  }
+
+  async function openCompare() {
+    if (compareIds.length < 2) return toast("Adicione pelo menos 2 anúncios para comparar");
+    const token = openModal(`<h2>Comparando ${compareIds.length} anúncios…</h2><p class="hint">Buscando fotos, versões e vendedor…</p>`, false);
+    const items = await Promise.all(
+      compareIds.map(async (id) => {
+        const base = findItem(id) || { id, titulo: "", preco_cny: null };
+        try {
+          const data = await api("/api/item", { id });
+          const merged = { ...base, ...(data.item || {}) };
+          merged.id = String(merged.id || id);
+          pool.set(String(id), merged);
+          return merged;
+        } catch {
+          return base;
+        }
+      })
+    );
+    if (token !== modalToken) return;
+    compareCurrent = items;
+    const cell = (it) => {
+      const titulo = cleanTitle(it.titulo || it.descricao || "");
+      const versoes = Array.isArray(it.versoes) ? it.versoes : [];
+      const escolhida = variantStore()[String(it.id)] || "";
+      const v1 = versoes.find((v) => /1\s*TB|1\s*T/i.test(v.rotulo) && v.preco != null);
+      const linhas = versoes.length
+        ? versoes
+            .map(
+              (v) =>
+                `<span class="tag ${v.rotulo === escolhida ? "tag-good" : ""}">${esc(v.rotulo)}${
+                  v.preco != null ? ` ¥${cny(v.preco)}` : ""
+                }</span>`
+            )
+            .join("")
+        : "—";
+      const alertas = (it.alertas || []).map((a) => a.texto).join(" · ") || "—";
+      const selos = [
+        it.condicao ? condLabel(it.condicao) : "",
+        it.daigou ? "Daigou" + (it.daigou_origem ? " · " + it.daigou_origem : "") : "",
+        ...(it.destaques || []),
+      ]
+        .filter(Boolean)
+        .join(" · ") || "—";
+      return `<td>
+        <div class="cmp-head">
+          ${it.imagem ? `<img src="${esc(imgUrl(it.imagem, 240))}" alt="" loading="lazy" />` : `<div class="ph">🐟</div>`}
+          <b class="cmp-title">${esc(titulo)}</b>
+        </div>
+        <div class="cmp-price"><span class="price"><small>¥</small>${it.preco_cny != null ? cny(it.preco_cny) : "—"}</span>
+          ${v1 ? `<span class="tag tag-ver">1TB ¥${cny(v1.preco)}</span>` : ""}</div>
+        <div class="tags">${linhas}</div>
+        <div class="cmp-row"><span>Selos:</span> ${esc(selos)}</div>
+        <div class="cmp-row"><span>Vendedor:</span> ${esc(it.loja || "—")}${it.cidade ? " · " + esc(it.cidade) : ""}</div>
+        <div class="cmp-row"><span>Alertas:</span> ${esc(alertas)}</div>
+        <div class="copy-row">
+          <a class="btn btn-yellow btn-sm" href="${esc(cssbuyUrl(it.id))}" target="_blank" rel="noopener">CSSBuy ↗</a>
+          <a class="btn btn-soft btn-sm" href="${esc(goofishUrl(it.id))}" target="_blank" rel="noopener">Goofish ↗</a>
+          <button type="button" class="btn btn-soft btn-sm" data-compare-remove="${esc(it.id)}">Remover</button>
+        </div>
+      </td>`;
+    };
+    openModal(
+      `<h2>Comparar anúncios</h2>
+       <div class="compare-wrap"><table class="compare-table"><tbody>
+         <tr>${items.map(cell).join("")}</tr>
+       </tbody></table></div>
+       <div class="row">
+         <button type="button" class="btn btn-yellow" data-export-compare>Baixar comparação (CSV)</button>
+         <button type="button" class="btn btn-soft" data-clear-compare>Limpar comparador</button>
+       </div>
+       <p class="hint">Dica: escolha a versão no anúncio (ex.: 1TB) antes de comparar — o preço da versão aparece nos selos.</p>`,
+      false
+    );
+    // re-render after openModal increments token
+  }
+
+  function exportCompareCsv() {
+    const cell = (v) => {
+      let x = String(v ?? "");
+      if (/^[=+\-@\t]/.test(x)) x = "'" + x;
+      return `"${x.replace(/"/g, '""')}"`;
+    };
+    const rows = [["codigo", "titulo", "preco_base_cny", "versoes", "condicao", "selos", "vendedor", "cidade", "alertas", "goofish", "cssbuy"]];
+    for (const it of compareCurrent) {
+      const vers = (it.versoes || []).map((v) => `${v.rotulo}${v.preco != null ? "=" + v.preco : ""}`).join(" | ");
+      rows.push([
+        it.id, cleanTitle(it.titulo || ""), it.preco_cny, vers, it.condicao || "",
+        (it.destaques || []).join(" | "), it.loja || "", it.cidade || "",
+        (it.alertas || []).map((a) => a.texto).join(" | "),
+        goofishUrl(it.id), cssbuyUrl(it.id),
+      ]);
+    }
+    const blob = new Blob(["\ufeff" + rows.map((r) => r.map(cell).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "comparacao-xianyu.csv";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast("CSV da comparação baixado!");
+  }
+
+  /* ---------- monitor de precos / alertas ---------- */
+  function getHist() {
+    const h = load(HIST_KEY, {});
+    return h && typeof h === "object" ? h : {};
+  }
+  function pushHist(id, preco) {
+    if (preco == null || isNaN(Number(preco))) return;
+    const h = getHist();
+    const arr = Array.isArray(h[id]) ? h[id] : [];
+    arr.push({ ts: Date.now(), p: Number(preco) });
+    h[id] = arr.slice(-40);
+    save(HIST_KEY, h);
+  }
+  function sparkline(points) {
+    const vals = (points || []).map((x) => Number(x.p)).filter((v) => !isNaN(v));
+    if (vals.length < 2) return "";
+    const min = Math.min(...vals), max = Math.max(...vals), span = max - min || 1;
+    const pts = vals
+      .map((v, i) => `${(i / (vals.length - 1)) * 76 + 2},${22 - ((v - min) / span) * 20}`)
+      .join(" ");
+    return `<svg class="spark" viewBox="0 0 80 24" aria-hidden="true"><polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  }
+  function watchCfg() {
+    const c = load(WATCH_CFG_KEY, {});
+    return { auto: c.auto !== false, webhook: c.webhook || "" };
+  }
+  function saveWatchCfg(patch) {
+    save(WATCH_CFG_KEY, { ...watchCfg(), ...patch });
+    syncWatchlistSoon();
+  }
+  let watchTimer = null;
+  function syncWatchlistSoon() {
+    clearTimeout(watchTimer);
+    watchTimer = setTimeout(syncWatchlist, 600);
+  }
+  async function syncWatchlist() {
+    const cfg = watchCfg();
+    const vs = variantStore();
+    const items = getList().map((x) => {
+      const rot = vs[String(x.id)] || "";
+      let precoVar = null;
+      if (rot && Array.isArray(x.versoes)) {
+        const v = x.versoes.find((y) => y.rotulo === rot);
+        if (v && v.preco != null) precoVar = Number(v.preco);
+      }
+      return {
+        id: x.id, titulo: x.titulo, rotulo: rot,
+        preco: precoVar != null ? precoVar : x.preco_cny,
+        preco_base: x.preco_cny, preco_versao: precoVar,
+        versoes: x.versoes || [], loja: x.loja, imagem: x.imagem, condicao: x.condicao,
+      };
+    });
+    try {
+      await fetch("/api/watchlist", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ itens: items, webhook: cfg.webhook, intervalo: 900 }),
+      });
+    } catch {}
+  }
+  function notifyAlert(texto) {
+    try {
+      if ("Notification" in window && Notification.permission === "granted") {
+        new Notification("Xianyu BR — alerta de preço", { body: texto, icon: "/icon-192.png" });
+      }
+    } catch {}
+  }
+  async function checkPrices(silent = false) {
+    const list = getList();
+    if (!list.length) return toast("Sua lista está vazia");
+    if (!silent) {
+      if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {});
+      toast("Verificando preços… pode levar alguns segundos");
+    }
+    await syncWatchlist();
+    let data;
+    try {
+      const res = await fetch("/api/watchlist", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ acao: "check" }),
+      });
+      data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || "erro");
+    } catch (e) {
+      if (!silent) toast("Falha ao verificar: " + e.message);
+      return;
+    }
+    const byId = new Map((data.resultados || []).map((r) => [String(r.id), r]));
+    let baixou = 0, alerts = 0;
+    const nova = getList().map((x) => {
+      const r = byId.get(String(x.id));
+      if (!r) return x;
+      const upd = { ...x, status_preco: r.status, tipo_preco: r.tipo, msg_preco: r.mensagem || "", verificado_em: Date.now() };
+      if (r.status === "ok") {
+        if (r.preco != null) {
+          pushHist(x.id, r.preco);
+          upd.preco_var = r.preco;
+        }
+        if (r.preco_base != null) upd.preco_cny = r.preco_base;
+        if (Array.isArray(r.versoes)) upd.versoes = r.versoes;
+        if (r.tipo === "baixou") baixou++;
+        if (r.tipo && r.tipo !== "ok") alerts++;
+      } else alerts++;
+      return upd;
+    });
+    save(LIST_KEY, nova);
+    renderCount();
+    save(SEEN_KEY, Math.max(Date.now(), ...(data.alertas || []).map((a) => a.ts || 0)));
+    for (const a of data.alertas || []) {
+      if (!silent) toast(a.texto);
+      notifyAlert(a.texto);
+    }
+    if (!silent) openList();
+  }
+  async function pollWatchAlerts() {
+    try {
+      const res = await fetch("/api/watchlist");
+      const data = await res.json();
+      const alerts = data.alertas || [];
+      const seen = Number(load(SEEN_KEY, 0)) || 0;
+      const novos = alerts.filter((a) => (a.ts || 0) > seen);
+      if (novos.length) {
+        save(SEEN_KEY, Math.max(...novos.map((a) => a.ts || 0)));
+        for (const a of novos.slice(-3)) {
+          toast(a.texto);
+          notifyAlert(a.texto);
+        }
+      }
+    } catch {}
+  }
+
+  /* ---------- backup ---------- */
+  const BACKUP_KEYS = [LIST_KEY, VARIANT_KEY, CALC_KEY, PREF_KEY, PAGE_KEY, TR_PREF_KEY, RECENT_KEY, COMPARE_KEY, HIST_KEY, WATCH_CFG_KEY];
+  function exportBackup() {
+    const dados = {};
+    for (const k of BACKUP_KEYS) dados[k] = load(k, null);
+    const obj = { app: "goofish-br", versao: 1, exportado_em: new Date().toISOString(), dados };
+    const blob = new Blob([JSON.stringify(obj, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `goofish-br-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast("Backup exportado!");
+  }
+  async function importBackupFile(file) {
+    if (!file) return;
+    try {
+      const txt = await file.text();
+      const obj = JSON.parse(txt);
+      if (!obj || obj.app !== "goofish-br" || !obj.dados || typeof obj.dados !== "object") {
+        throw new Error("Arquivo de backup inválido");
+      }
+      for (const k of BACKUP_KEYS) if (k in obj.dados && obj.dados[k] !== null) save(k, obj.dados[k]);
+      state.pageSize = Number(load(PAGE_KEY, 24)) || 24;
+      if (!PAGE_SIZES.includes(state.pageSize)) state.pageSize = 24;
+      state.autoTranslate = load(TR_PREF_KEY, true) !== false;
+      trCache = null;
+      compareIds = load(COMPARE_KEY, []);
+      if (els.pageSize) els.pageSize.value = String(state.pageSize);
+      if (els.autoTranslate) els.autoTranslate.checked = state.autoTranslate;
+      renderCount();
+      renderHot();
+      renderCompareBar();
+      syncCompareButtons();
+      syncWatchlistSoon();
+      toast("Backup importado com sucesso!");
+      openList();
+    } catch (e) {
+      toast("Falha ao importar: " + e.message);
+    }
+  }
+
+  /* ---------- busca por imagem ---------- */
+  function resizeImageFile(file, maxSide = 900) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("Não consegui ler o arquivo"));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error("Arquivo não é uma imagem válida"));
+        img.onload = () => {
+          const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+          resolve(canvas.toDataURL("image/jpeg", 0.82));
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+  function openImageSearch() {
+    openModal(
+      `<h2>Buscar por imagem</h2>
+       <div class="img-search-box">
+         <input type="file" id="img-file" accept="image/*" />
+         <div class="row">
+           <input type="text" id="img-url" placeholder="ou cole a URL de uma imagem (https://...)" />
+           <button type="button" class="btn btn-yellow btn-sm" data-run-image>Buscar</button>
+         </div>
+         <p class="hint">A imagem é redimensionada e enviada ao Hubbuy para procurar anúncios parecidos no Xianyu. Se o provedor não retornar resultados, use a busca por texto.</p>
+         <div id="img-preview"></div>
+       </div>`,
+      true
+    );
+    const file = $("#img-file");
+    file?.addEventListener("change", async () => {
+      if (!file.files[0]) return;
+      try {
+        const dataUrl = await resizeImageFile(file.files[0]);
+        const prev = $("#img-preview");
+        if (prev) {
+          prev.innerHTML = `<img src="${dataUrl}" alt="prévia" class="img-preview" />`;
+          prev.dataset.dataUrl = dataUrl;
+        }
+      } catch (e) {
+        toast(e.message);
+      }
+    });
+  }
+  async function runImageSearch() {
+    const preview = $("#img-preview");
+    const url = ($("#img-url")?.value || "").trim();
+    const dataUrl = preview?.dataset.dataUrl || "";
+    if (!url && !dataUrl) return toast("Escolha uma imagem ou cole a URL");
+    const token = openModal(`<h2>Buscando por imagem…</h2><p class="hint">Consultando o Xianyu pelo Hubbuy…</p>`, true);
+    try {
+      const res = await fetch("/api/image-search", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(url ? { imageUrl: url } : { imageBase64: dataUrl }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (token !== modalToken) return;
+      if (!res.ok || data.error) throw new Error(data.error || "Erro na busca");
+      const items = remember(data.itens || []);
+      if (!items.length) {
+        openModal(
+          `<h2>Sem resultados por imagem</h2><p class="hint">${esc(data.aviso || "Nenhum anúncio parecido encontrado.")}</p><button type="button" class="btn btn-yellow btn-sm" id="img-try-again">Tentar outra imagem</button>`,
+          true
+        );
+        $("#img-try-again")?.addEventListener("click", openImageSearch);
+        return;
+      }
+      const rtoken = openModal(
+        `<h2>Resultados da busca por imagem</h2>
+         <p class="hint">${items.length} anúncio(s) parecidos · clique num card para abrir, ver o vendedor e copiar o link do CSSBuy.</p>
+         <div class="grid">${items.map(cardHtml).join("")}</div>`,
+        false
+      );
+      if (rtoken === modalToken) {
+        syncCompareButtons();
+        translateCards($("#modal-body"));
+      }
+    } catch (e) {
+      if (token !== modalToken) return;
+      openModal(
+        `<h2>Não foi possível buscar por imagem</h2><p class="hint">${esc(e.message)}</p><button type="button" class="btn btn-yellow btn-sm" id="img-try-again">Tentar outra imagem</button>`,
+        true
+      );
+      $("#img-try-again")?.addEventListener("click", openImageSearch);
+    }
+  }
+
+  function openList() {
+    const list = getList();
+    const format = copyFormat();
+    const cfg = watchCfg();
+    const hist = getHist();
+    const vs = variantStore();
+    let totalCny = 0;
+    const linhas = list.map((x) => {
+      const rot = vs[String(x.id)] || "";
+      const vers = Array.isArray(x.versoes) ? x.versoes : [];
+      const v = rot ? vers.find((y) => y.rotulo === rot) : null;
+      const precoShow = v && v.preco != null ? Number(v.preco) : x.preco_var != null ? Number(x.preco_var) : Number(x.preco_cny || 0);
+      totalCny += precoShow;
+      let status = "";
+      if (x.tipo_preco === "baixou") status = `<span class="tag tag-good">⬇ ${esc(x.msg_preco || "baixou")}</span>`;
+      else if (x.tipo_preco === "subiu") status = `<span class="tag tag-atencao">⬆ ${esc(x.msg_preco || "subiu")}</span>`;
+      else if (x.tipo_preco === "versao") status = `<span class="tag tag-good">${esc(x.msg_preco || "versão disponível")}</span>`;
+      else if (x.status_preco === "removido") status = `<span class="tag tag-nao_venda">❌ removido</span>`;
+      else if (x.status_preco === "erro") status = `<span class="tag tag-atencao">⚠ falha ao verificar</span>`;
+      const spark = sparkline(hist[String(x.id)]);
+      return `
+         <div class="list-item">
+           ${x.imagem ? `<img src="${esc(imgUrl(x.imagem, 160))}" alt="" loading="lazy" decoding="async" />` : `<div class="ph">🐟</div>`}
+           <div class="info" data-act="open" data-id="${esc(x.id)}">
+             <div class="t">${esc(cleanTitle(x.titulo))}</div>
+             <span class="price"><small>¥</small>${cny(precoShow)}</span> <span class="brl">${esc(state.cnyBrl ? toBrl(precoShow) : "")}</span>
+             ${rot ? `<span class="tag tag-ver">${esc(rot)}</span>` : ""}
+             ${spark ? `<span class="spark-wrap" title="Histórico de preços">${spark}</span>` : ""}
+             ${status}
+           </div>
+           <button type="button" class="btn btn-soft btn-sm" data-act="copy" data-id="${esc(x.id)}">Copiar</button>
+           <button type="button" class="btn btn-soft btn-sm" data-remove="${esc(x.id)}" aria-label="Remover">×</button>
+         </div>`;
+    }).join("");
+    openModal(
+      `<h2>Minha lista</h2>
+       ${list.length ? "" : `<p class="hint">Toque em ♡ num anúncio para guardar e comparar aqui.</p>`}
+       ${linhas}
+       ${list.length ? `
+         <div class="list-total"><span>${list.length} item(ns)</span><span>¥ ${cny(totalCny)} ${state.cnyBrl ? "≈ " + toBrl(totalCny) : ""} (só produtos)</span></div>
+         <div class="row">
+           <button type="button" class="btn btn-yellow" data-check-prices>🔍 Verificar preços agora</button>
+           <button type="button" class="btn btn-soft" data-copy-all>Copiar todos os links</button>
+           <button type="button" class="btn btn-soft" data-export>Baixar planilha (CSV)</button>
+           ${compareIds.length >= 2 ? `<button type="button" class="btn btn-soft" data-open-compare>⚖ Comparar (${compareIds.length})</button>` : ""}
+           <button type="button" class="btn btn-soft" data-clear-list>Limpar</button>
+         </div>
+         <div class="watch-cfg">
+           <label class="check-row-item"><input type="checkbox" id="watch-auto"${cfg.auto ? " checked" : ""} /> Monitorar preços automaticamente (a cada 15 min enquanto o app estiver aberto + servidor)</label>
+           <input type="text" id="watch-webhook" value="${esc(cfg.webhook)}" placeholder="Webhook opcional p/ alertas: ntfy, Discord ou Telegram (https://...)" />
+         </div>
+         <div class="row">
+           <button type="button" class="btn btn-soft btn-sm" data-export-backup>Exportar backup (JSON)</button>
+           <button type="button" class="btn btn-soft btn-sm" data-import-backup>Importar backup</button>
+           <input type="file" id="import-backup" accept=".json,application/json" hidden />
+         </div>` : `<div class="row"><button type="button" class="btn btn-soft btn-sm" data-export-backup>Exportar backup (JSON)</button><button type="button" class="btn btn-soft btn-sm" data-import-backup>Importar backup</button><input type="file" id="import-backup" accept=".json,application/json" hidden /></div>`}
+       <p class="hint row">O botão “Copiar” copia:
+         <select data-format-pref aria-label="Formato ao copiar">
+           ${Object.entries(FORMAT_NAME).map(([k, v]) => `<option value="${k}"${k === format ? " selected" : ""}>${v}</option>`).join("")}
+         </select></p>`,
+      true
+    );
+  }
+
+  function exportCsv() {
+    const cell = (v) => {
+      let s = String(v ?? "");
+      if (/^[=+\-@\t]/.test(s)) s = "'" + s; // titulo de vendedor nao vira formula
+      return `"${s.replace(/"/g, '""')}"`;
+    };
+    const rows = [["codigo", "titulo", "preco_cny", "preco_brl_aprox", "vendedor", "goofish", "cssbuy"]];
+    for (const x of getList()) {
+      rows.push([x.id, cleanTitle(x.titulo), x.preco_cny, state.cnyBrl ? (x.preco_cny * state.cnyBrl).toFixed(2) : "", x.loja, goofishUrl(x.id), cssbuyUrl(x.id)]);
+    }
+    const blob = new Blob(["\ufeff" + rows.map((r) => r.map(cell).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "minha-lista-xianyu.csv";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  function openCalc() {
+    openModal(`<h2>Quanto chega no Brasil</h2>${calcHtml("", false)}`, true);
+    updateCalc(false);
+  }
+
+  function openGuide(section) {
+    const terms = [
+      ["全新 / 未拆封", "Novo / lacrado"], ["99新 / 95成新", "Quase novo (quanto maior, melhor)"],
+      ["国行", "Versão da China"], ["港版 / 港行", "Versão de Hong Kong"], ["包邮", "Frete grátis dentro da China"],
+      ["卡贴机 / 有锁", "Bloqueado em operadora: evite"], ["监管机", "Bloqueio de empresa (MDM): evite"],
+      ["ID锁", "Trava de conta: evite"], ["拆修 / 换屏", "Já consertado / tela trocada"], ["后压屏", "Tela recondicionada"],
+      ["定金", "Sinal: o preço não é o total"], ["回收 / 求购", "Quer comprar, não vender"],
+    ];
+    openModal(
+      `<h2>Como comprar pelo Brasil</h2>
+       <ol class="steps">
+         <li><b>Busque</b> aqui (pode escrever em português; categorias comuns viram chinês).</li>
+         <li><b>Leia os alertas</b> do anúncio e desconfie de preço muito abaixo dos outros.</li>
+         <li><b>Abra no CSSBuy</b> pelo botão, ou copie o link e cole na busca do site.</li>
+         <li><b>Cole o recado em chinês</b> na observação do pedido, para o agente perguntar ao vendedor.</li>
+         <li><b>Confira as fotos</b> quando o item chegar ao armazém, antes do envio internacional.</li>
+         <li><b>Envie e pague os impostos</b> na chegada ao Brasil (veja a calculadora).</li>
+       </ol>
+       <h3 id="guide-cssbuy">Sem conta no Xianyu? Fale pelo CSSBuy</h3>
+       <ol class="steps">
+         <li>No anúncio, use <b>Falar com vendedor → Copiar pergunta p/ CSSBuy</b> (já sai link + pergunta em chinês; use PT → 中文 se você escrever em português).</li>
+         <li>No CSSBuy, cole o link no campo de busca / pedido (ou use a página <b>Buy For Me</b> para uma encomenda personalizada) e cole a pergunta na <b>observação do pedido</b> ou envie ao <b>atendimento</b>.</li>
+         <li>O agente do CSSBuy fala com o vendedor em chinês, confirma estoque, versão (ex.: 1TB), preço e diferença, e responde para você antes de comprar.</li>
+         <li>Depois de confirmar, pague o pedido/diferença; o CSSBuy compra, recebe no armazém e envia para o Brasil.</li>
+       </ol>
+       <h3 id="guide-login">Ativar a busca oficial do Goofish</h3>
+       <p>Precisa de uma conta Xianyu/Taobao (o cadastro pode pedir SMS, que nem sempre chega a número brasileiro). No terminal:</p>
+       <p><code>cd ~/Projects/goofish-br &amp;&amp; node goofish_login.js</code></p>
+       <p class="hint">Entre na conta na janela que abrir e depois recarregue esta página. Os cookies ficam só no seu computador.</p>
+       <h3>Palavras que valem dinheiro</h3>
+       <table class="terms">${terms.map(([a, b]) => `<tr><td>${a}</td><td>${b}</td></tr>`).join("")}</table>`,
+      true
+    );
+    if (section === "login") $("#guide-login").scrollIntoView();
+  }
+
+  function openPanel(name) {
+    if (name === "list") openList();
+    else if (name === "calc") openCalc();
+    else if (name === "guide" || name === "login") openGuide(name);
+    else if (name === "paste") openPaste();
+    else if (name === "top") window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  /* ---------- eventos ---------- */
+  $("#search-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    closeSuggest();
+    goSearch(els.q.value);
+  });
+  $("#paste-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const v = $("#paste-input").value.trim();
+    if (v) convert(v);
+  });
+  $("#price-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    changeFilters({ min: els.min.value.trim(), max: els.max.value.trim() });
+  });
+  els.q.addEventListener("input", onType);
+  els.q.addEventListener("focus", onType);
+  els.q.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeSuggest();
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const rows = $$("button", els.suggest);
+    if (els.suggest.hidden || !rows.length) return;
+    e.preventDefault();
+    const cur = rows.findIndex((r) => r.classList.contains("active"));
+    const next = (cur + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length;
+    rows.forEach((r, i) => r.classList.toggle("active", i === next));
+    els.q.value = rows[next].dataset.search;
+  });
+
+  document.addEventListener("submit", (e) => {
+    if (!e.target.matches("[data-paste-form]")) return;
+    e.preventDefault();
+    const v = $("input", e.target).value.trim();
+    if (v) convert(v);
+  });
+
+  document.addEventListener("click", (e) => {
+    const t = e.target;
+    if (!t.closest(".search-container")) closeSuggest();
+
+    // menus suspensos: abre no clique e fecha depois de escolher
+    const dd = t.closest(".dropdown");
+    $$(".dropdown").forEach((d) => {
+      if (d !== dd) d.classList.remove("open", "closed");
+    });
+    if (dd) {
+      const chose = !!t.closest(".menu button");
+      dd.classList.toggle("closed", chose);
+      dd.classList.toggle("open", !chose);
+      if (chose) document.activeElement?.blur();
+    }
+
+    if (t.closest("[data-close]")) return closeModal();
+
+    if (t.closest("[data-copy-variant]")) {
+      if (!modalItemId || !selectedVariant) return toast("Selecione uma versão primeiro");
+      const v = selectedVariant;
+      const phrase = `【版本】要 ${v.rotulo} 版本${v.preco != null ? `（${Number(v.preco)} 元）` : ""}，请确认有货${v.preco == null ? "和价格" : ""}。`;
+      const text = `${cssbuyUrl(modalItemId)}\n${phrase}`;
+      return copyText(text, `Link CSSBuy + recado ${v.rotulo} copiados!`);
+    }
+    if (t.closest("[data-share-item]")) return shareItem(modalItemId || $("#modal-body .buy-row a")?.href?.match(/id=(\d+)/)?.[1]);
+    if (t.closest("[data-toggle-desc]")) {
+      const box = $(".item-info");
+      const btn = t.closest("[data-toggle-desc]");
+      if (box) {
+        const on = box.classList.toggle("desc-pt-only");
+        btn.textContent = on ? "Ver original 中文" : "Ver só PT";
+      }
+      return;
+    }
+    if (t.closest("[data-copy-pt]")) {
+      const box = $("#item-desc-pt");
+      const text = box && !box.hidden && box.textContent.trim() ? box.textContent.trim() : ($(".item-desc")?.textContent.trim() || "");
+      return text ? copyText(text, "Título traduzido copiado!") : toast("Tradução ainda carregando…");
+    }
+
+    const vbtn = t.closest("[data-variant-index]");
+    if (vbtn) return selectVariant(Number(vbtn.dataset.variantIndex));
+
+    // galeria / lightbox
+    if (t.closest("[data-gallery-retry]")) return loadDetail(findItem(gallery.id), modalToken, true);
+    const gNav = t.closest("[data-gallery-nav]");
+    if (gNav) return setGallery(gallery.idx + Number(gNav.dataset.galleryNav));
+    const gThumb = t.closest("[data-gallery-thumb]");
+    if (gThumb) return setGallery(Number(gThumb.dataset.galleryThumb));
+    if (t.closest("[data-gallery-zoom]") || t.closest(".gallery-main")) return openLightbox();
+    if (t.closest("[data-lightbox-close]") || (t.classList && t.classList.contains("lightbox"))) return closeLightbox();
+    const lbNav = t.closest("[data-lightbox-nav]");
+    if (lbNav) return lightboxNav(Number(lbNav.dataset.lightboxNav));
+
+    // falar com o vendedor
+    if (t.closest("[data-contact-toggle]")) {
+      const panel = $("#contact-panel");
+      if (panel) {
+        panel.hidden = !panel.hidden;
+        if (!panel.hidden) $("#contact-text")?.focus();
+      }
+      return;
+    }
+    const tpl = t.closest("[data-contact-template]");
+    if (tpl) {
+      const ta = $("#contact-text");
+      if (ta) {
+        ta.value = tpl.dataset.contactTemplate;
+        ta.focus();
+      }
+      return;
+    }
+    const ask = t.closest("[data-copy-ask]");
+    if (ask) return copyAsk(ask.dataset.id || modalItemId);
+    const send = t.closest("[data-contact-send]");
+    if (send) return sendMessage(send);
+    const contactTr = t.closest("[data-contact-translate]");
+    if (contactTr) return translateContactMessage(contactTr);
+
+    const pageBtn = t.closest("[data-page]");
+    if (pageBtn) {
+      const n = Number(pageBtn.dataset.page);
+      if (n >= 1 && n !== state.page) {
+        state.page = n;
+        els.grid.scrollIntoView({ behavior: "smooth", block: "start" });
+        search(false);
+      }
+      return;
+    }
+
+    if (t.closest("[data-home]")) {
+      e.preventDefault();
+      return goHome();
+    }
+
+    const act = t.closest("[data-act]");
+    if (act) {
+      const { id, format } = act.dataset;
+      if (act.dataset.act === "buy") return;
+      if (act.dataset.act === "copy") return copyItem(id, format);
+      if (act.dataset.act === "save") return toggleList(findItem(id));
+      if (act.dataset.act === "compare") return toggleCompare(id);
+      if (act.dataset.act === "open") return openItem(findItem(id));
+    }
+
+    const open = t.closest("[data-open]");
+    if (open) return openPanel(open.dataset.open);
+    const s = t.closest("[data-search]");
+    if (s) return goSearch(s.dataset.search, s.dataset.global === "1" ? { global: true } : null);
+    const tab = t.closest("[data-tab]");
+    if (tab) return loadTab(tab.dataset.tab);
+
+    const sort = t.closest("[data-sort]");
+    if (sort) {
+      const v = sort.dataset.sort;
+      return changeFilters({ sort: v === "reduce" && state.filters.sort === "reduce" ? "relevance" : v });
+    }
+    const cond = t.closest("[data-cond]");
+    if (cond) return changeFilters({ cond: cond.dataset.cond });
+    const cap = t.closest("[data-cap]");
+    if (cap) return changeFilters({ capacidade: cap.dataset.cap || "" });
+    const pub = t.closest("[data-published]");
+    if (pub) return changeFilters({ published: Number(pub.dataset.published) });
+    if (t.closest("#global-toggle")) return changeFilters({ global: !state.filters.global });
+    if (t.closest("#load-more")) {
+      state.page += 1;
+      return search(false);
+    }
+    if (t.closest("[data-retry]")) return state.view === "search" ? search(true, { force: true }) : loadTab(state.tab);
+    if (t.closest("[data-clear]")) return changeFilters({ ...DEFAULT_FILTERS(), ocultar_iscas: false });
+
+    const retry = t.closest("[data-similar-retry]");
+    if (retry) {
+      $("#similar").innerHTML = `<div class="similar-row">${skeletons(4)}</div>`;
+      return loadSimilar(findItem(retry.dataset.similarRetry), modalToken);
+    }
+    if (t.closest("[data-copy-note]")) {
+      const note = $("#note").value.trim();
+      return note ? copyText(note, "Recado copiado!") : toast("Marque uma pergunta ou selecione uma versão");
+    }
+    const remove = t.closest("[data-remove]");
+    if (remove) {
+      setList(getList().filter((x) => x.id !== remove.dataset.remove));
+      $$(`.card [data-act="save"][data-id="${CSS.escape(remove.dataset.remove)}"]`).forEach((b) => {
+        b.classList.remove("on");
+        b.textContent = "♡";
+      });
+      return openList();
+    }
+    if (t.closest("[data-copy-all]")) {
+      return copyText(getList().map((x) => textFor(x.id)).join("\n"), "Todos copiados!");
+    }
+    if (t.closest("[data-export]")) return exportCsv();
+    if (t.closest("[data-open-compare]")) return openCompare();
+    if (t.closest("[data-clear-compare]")) {
+      compareIds = [];
+      save(COMPARE_KEY, compareIds);
+      syncCompareButtons();
+      renderCompareBar();
+      if ($(".compare-table")) closeModal();
+      return;
+    }
+    if (t.closest("[data-export-compare]")) return exportCompareCsv();
+    const crem = t.closest("[data-compare-remove]");
+    if (crem) {
+      toggleCompare(crem.dataset.compareRemove);
+      if (compareIds.length >= 2) openCompare();
+      else closeModal();
+      return;
+    }
+    if (t.closest("[data-check-prices]")) return checkPrices(false);
+    if (t.closest("[data-export-backup]")) return exportBackup();
+    if (t.closest("[data-import-backup]")) return $("#import-backup")?.click();
+    if (t.closest("#img-search-btn")) return openImageSearch();
+    if (t.closest("[data-run-image]")) return runImageSearch();
+    if (t.closest("[data-clear-list]") && window.confirm("Apagar todos os itens da lista?")) {
+      setList([]);
+      $$('.card [data-act="save"]').forEach((b) => {
+        b.classList.remove("on");
+        b.textContent = "♡";
+      });
+      return openList();
+    }
+  });
+
+  document.addEventListener("change", (e) => {
+    const t = e.target;
+    if (t.id === "page-size") {
+      const v = Number(t.value);
+      state.pageSize = PAGE_SIZES.includes(v) ? v : 24;
+      save(PAGE_KEY, state.pageSize);
+      if (state.view === "search") {
+        history.replaceState(null, "", urlFor());
+        search(true);
+      } else loadTab(state.tab);
+      return;
+    }
+    if (t.id === "auto-translate") {
+      state.autoTranslate = !!t.checked;
+      save(TR_PREF_KEY, state.autoTranslate);
+      if (state.autoTranslate) {
+        translateCards();
+        refreshModalTranslation();
+      } else {
+        restoreCardTranslations();
+        const box = $("#item-desc-pt");
+        if (box) box.hidden = true;
+      }
+      return;
+    }
+    if (t.matches("[data-quick]")) {
+      const quick = $$("[data-quick]").filter((c) => c.checked).map((c) => c.dataset.quick);
+      changeFilters({ quick });
+    } else if (t.matches("[data-flag]")) {
+      changeFilters({ [t.dataset.flag]: t.checked });
+    } else if (t.matches("[data-question]")) {
+      $("#note").value = $$("[data-question]")
+        .filter((c) => c.checked)
+        .map((c) => QUESTIONS[Number(c.dataset.question)][0])
+        .join("\n");
+    } else if (t.matches("[data-format-pref]")) {
+      save(PREF_KEY, t.value);
+    } else if (t.matches("[data-calc]")) {
+      updateCalc(t.dataset.calc);
+    } else if (t.id === "import-backup") {
+      importBackupFile(t.files && t.files[0]);
+    } else if (t.id === "watch-webhook") {
+      saveWatchCfg({ webhook: t.value.trim() });
+    } else if (t.id === "watch-auto") {
+      saveWatchCfg({ auto: t.checked });
+    }
+  });
+  document.addEventListener("input", (e) => {
+    if (e.target.matches("[data-calc]")) updateCalc(e.target.dataset.calc);
+  });
+
+  let touchStart = null;
+  document.addEventListener(
+    "touchstart",
+    (e) => {
+      const zone = e.target.closest && e.target.closest(".gallery-main, .lightbox");
+      if (!zone || gallery.imgs.length < 2) return;
+      const t = e.touches[0];
+      touchStart = { x: t.clientX, y: t.clientY };
+    },
+    { passive: true }
+  );
+  document.addEventListener(
+    "touchend",
+    (e) => {
+      if (!touchStart) return;
+      const t = e.changedTouches[0];
+      const dx = t.clientX - touchStart.x;
+      const dy = t.clientY - touchStart.y;
+      touchStart = null;
+      if (Math.abs(dx) < 40 || Math.abs(dx) < Math.abs(dy)) return;
+      if (lightboxOpen) lightboxNav(dx < 0 ? 1 : -1);
+      else setGallery(gallery.idx + (dx < 0 ? 1 : -1));
+    },
+    { passive: true }
+  );
+
+  document.addEventListener("keydown", (e) => {
+    if (
+      e.key === "/" &&
+      !e.ctrlKey && !e.metaKey && !e.altKey &&
+      els.modal.hidden &&
+      !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || "")
+    ) {
+      e.preventDefault();
+      els.q.focus();
+      if (els.q.select) els.q.select();
+      return;
+    }
+    if (lightboxOpen) {
+      if (e.key === "Escape") return closeLightbox();
+      if (e.key === "ArrowLeft") return lightboxNav(-1);
+      if (e.key === "ArrowRight") return lightboxNav(1);
+    }
+    if (e.key === "Escape" && !els.modal.hidden) return closeModal();
+    if (
+      !els.modal.hidden &&
+      gallery.imgs.length > 1 &&
+      (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
+      !/INPUT|TEXTAREA/.test(document.activeElement?.tagName || "")
+    ) {
+      e.preventDefault();
+      return setGallery(gallery.idx + (e.key === "ArrowLeft" ? -1 : 1));
+    }
+    if ((e.key === "Enter" || e.key === " ") && e.target.matches(".card")) {
+      e.preventDefault();
+      openItem(findItem(e.target.dataset.id));
+    }
+  });
+
+  // ao passar o mouse no card, ja busca o detalhe (galeria completa) para abrir instantaneo
+  document.addEventListener("pointerover", (e) => {
+    const card = e.target.closest && e.target.closest(".card[data-id]");
+    if (card) prefetchDetail(card.dataset.id);
+  });
+
+  // imagem quebrada vira o marcador (sem handlers inline)
+  document.addEventListener(
+    "error",
+    (e) => {
+      if (e.target.tagName !== "IMG") return;
+      const ph = document.createElement("div");
+      ph.className = "ph";
+      ph.textContent = "🐟";
+      e.target.replaceWith(ph);
+    },
+    true
+  );
+
+  $$(".dropdown").forEach((d) => d.addEventListener("mouseleave", () => d.classList.remove("closed")));
+
+  window.addEventListener("popstate", () => {
+    closeModal();
+    readUrl();
+    render();
+  });
+
+  async function refreshModalTranslation() {
+    if (els.modal.hidden || !state.autoTranslate) return;
+    const box = $("#item-desc-pt");
+    const descEl = $(".item-desc");
+    if (!box || !descEl) return;
+    const text = descEl.textContent.trim();
+    if (!text) return;
+    const cached = trGet(text);
+    if (cached) {
+      box.hidden = false;
+      box.textContent = cached;
+      return;
+    }
+    try {
+      const arr = await translateBatch([text]);
+      if (els.modal.hidden || !box.isConnected || descEl.textContent.trim() !== text) return;
+      if (arr && arr[0]) {
+        box.hidden = false;
+        box.textContent = arr[0];
+      }
+    } catch {}
+  }
+
+  /* ---------- inicio ---------- */
+  async function boot() {
+    state.pageSize = Number(load(PAGE_KEY, 24)) || 24;
+    if (!PAGE_SIZES.includes(state.pageSize)) state.pageSize = 24;
+    state.autoTranslate = load(TR_PREF_KEY, true) !== false;
+    if (els.pageSize) els.pageSize.value = String(state.pageSize);
+    if (els.autoTranslate) els.autoTranslate.checked = state.autoTranslate;
+    $("#categories").innerHTML = CATEGORIES.map(
+      ([icon, links]) =>
+        `<div class="cate-row"><span class="icon">${icon}</span>${links
+          .map(([label, q]) => `<button type="button" data-search="${esc(q)}">${esc(label)}</button>`)
+          .join("<i>/</i>")}</div>`
+    ).join("");
+    renderHot();
+    renderCount();
+    const [rate, status] = await Promise.allSettled([api("/api/rate"), api("/api/status")]);
+    if (rate.status === "fulfilled" && rate.value.cny_brl) {
+      state.cnyBrl = rate.value.cny_brl;
+      state.usdBrl = rate.value.usd_brl;
+      els.rateNote.textContent = `¥1 ≈ ${brl(state.cnyBrl)} · ${rate.value.fonte}`;
+    }
+    state.logged = status.status === "fulfilled" && !!status.value.goofish.direct_available;
+    compareIds = load(COMPARE_KEY, []).filter(Boolean);
+    applyLoginState();
+    readUrl();
+    renderCompareBar();
+    render();
+    maybeOpenDeepLink();
+    if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+    setInterval(() => {
+      if (watchCfg().auto && getList().length && !document.hidden) checkPrices(true);
+    }, 15 * 60 * 1000);
+    setInterval(pollWatchAlerts, 60 * 1000);
+    setTimeout(pollWatchAlerts, 3000);
+  }
+
+  boot();
+})();

@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+node_modules/
+cookies.json
+goofish_cookies.json
+.env
+.env.*
+*.log
+.cache/
+*.bak
+*.tmp
+.DS_Store

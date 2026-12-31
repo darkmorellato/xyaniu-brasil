@@ -1,0 +1,1650 @@
+#!/usr/bin/env python3
+"""
+Servidor local do Goofish BR.
+
+- Serve o frontend em ./public
+- Expoe /api/search: tenta a busca oficial do Goofish (goofish_direct.py) quando
+  ha sessao/cookies; senao usa o Hubbuy como fallback (buscar_goofish.py)
+- Expoe /api/similar: recomendacoes oficiais do Goofish (se logado) ou
+  similares por variacoes de busca no Hubbuy (similar.py)
+- Expoe /api/feed: feed da home do Goofish (funciona anonimo do Brasil)
+- Expoe /api/hitnum: contagem oficial de anuncios do termo (anonimo)
+- Expoe /api/suggest: sugestoes de busca do Goofish (anonimo)
+- Expoe /api/status: se ha cookies de login / proxy configurados
+- Expoe /api/link: converte codigo/link (Goofish, CSSBuy, m.tb.cn) em links prontos
+- Expoe /api/rate (cotacao CNY -> BRL)
+
+Uso:
+  python3 server.py            # http://127.0.0.1:8787
+  python3 server.py --port 9000
+"""
+import argparse
+import concurrent.futures as cf
+import gzip
+import hashlib
+import importlib.util
+import json
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("image/svg+xml", ".svg")
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+PUBLIC = os.path.join(BASE, "public")
+_LOCAL_SCRIPT = os.path.join(BASE, "buscar_goofish.py")
+SCRIPT = os.environ.get("BUSCAR_GOOFISH") or (
+    _LOCAL_SCRIPT if os.path.isfile(_LOCAL_SCRIPT) else "/home/dark/buscar_goofish.py"
+)
+
+spec = importlib.util.spec_from_file_location("buscar_goofish", SCRIPT)
+bg = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bg)
+
+sys.path.insert(0, BASE)
+import similar as sim  # noqa: E402
+import goofish_direct as gd  # noqa: E402
+import translate as tr  # noqa: E402
+import compra  # noqa: E402
+import auto_tradutor as autotr  # noqa: E402
+
+sim.configure(bg.buscar_pagina)
+
+GOOFISH_HIT_CACHE = {}
+GOOFISH_HIT_TTL = 600
+
+# cache em memoria dos itens ja vistos (para /api/similar saber titulo/preco pelo id)
+ITEM_CACHE = {}
+ITEM_CACHE_MAX = 2000
+SIMILAR_CACHE = {}
+SIMILAR_TTL = 600
+ITEM_DETAIL_CACHE = {}
+ITEM_DETAIL_TTL = 1800
+CACHE_LOCK = threading.Lock()
+PAGE_CACHE = {}
+PAGE_TTL = 300
+PAGE_CACHE_FILE = os.environ.get(
+    "GOOFISH_SEARCH_CACHE", os.path.join(os.path.expanduser("~"), ".cache", "goofish-br", "search_cache.json")
+)
+HIT_POOL = cf.ThreadPoolExecutor(max_workers=4)
+
+
+def _page_cache_salvar():
+    try:
+        with CACHE_LOCK:
+            itens = sorted(PAGE_CACHE.items(), key=lambda kv: -kv[1][0])[:120]
+        data = {f"{k[0]}|{k[1]}": [ts, raw] for k, (ts, raw) in itens}
+        os.makedirs(os.path.dirname(PAGE_CACHE_FILE), exist_ok=True)
+        tmp = PAGE_CACHE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, PAGE_CACHE_FILE)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _page_cache_carregar():
+    try:
+        with open(PAGE_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        agora = time.time()
+        for k, v in (data or {}).items():
+            try:
+                termo, page = k.rsplit("|", 1)
+                ts, raw = v
+                if isinstance(raw, list) and raw and agora - float(ts) < 6 * 3600:
+                    PAGE_CACHE[(termo, int(page))] = (float(ts), raw)
+            except Exception:  # noqa: BLE001
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_page_cache_carregar()
+
+# Sessao HTTP compartilhada (keep-alive) para Hubbuy/Google/imagens
+HTTP_SESSION = bg.requests.Session()
+try:
+    _adapter = bg.requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
+    HTTP_SESSION.mount("https://", _adapter)
+    HTTP_SESSION.mount("http://", _adapter)
+except Exception:  # noqa: BLE001
+    pass
+
+# Cache em disco do proxy de imagens (miniaturas redimensionadas pelo CDN)
+IMG_CACHE_DIR = os.environ.get(
+    "GOOFISH_IMG_CACHE", os.path.join(os.path.expanduser("~"), ".cache", "goofish-br", "img")
+)
+IMG_W = {120, 160, 240, 360, 480, 720, 960, 1280, 1600}
+IMG_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
+def _img_url_permitida(u):
+    try:
+        p = urllib.parse.urlparse(u or "")
+        if p.scheme not in ("http", "https"):
+            return False
+        host = (p.hostname or "").lower()
+        return host == "alicdn.com" or host.endswith(".alicdn.com")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _img_resize(u, w):
+    try:
+        w = int(w)
+    except (TypeError, ValueError):
+        w = 0
+    if w not in IMG_W:
+        return u
+    try:
+        p = urllib.parse.urlparse(u)
+        if not (p.hostname or "").lower().endswith("alicdn.com"):
+            return u
+        if re.search(r"_\d+x\d+", p.path):
+            return u
+        return urllib.parse.urlunparse(
+            (p.scheme or "https", p.netloc, p.path + f"_{w}x{w}.jpg", p.params, p.query, p.fragment)
+        )
+    except Exception:  # noqa: BLE001
+        return u
+
+
+def _img_buscar(u, w):
+    """Baixa a imagem (de preferencia ja redimensionada pelo CDN) e guarda em disco."""
+    target = _img_resize(u, w)
+    key = hashlib.sha1((target + "|" + str(w or "")).encode("utf-8")).hexdigest()
+    folder = os.path.join(IMG_CACHE_DIR, key[:2])
+    data_path = os.path.join(folder, key + ".bin")
+    type_path = os.path.join(folder, key + ".ct")
+    if os.path.isfile(data_path):
+        try:
+            with open(data_path, "rb") as f:
+                body = f.read()
+            ctype = "image/jpeg"
+            if os.path.isfile(type_path):
+                with open(type_path, "r", encoding="utf-8") as f:
+                    ctype = f.read().strip() or ctype
+            return body, ctype
+        except Exception:  # noqa: BLE001
+            pass
+
+    headers = {
+        "User-Agent": IMG_UA,
+        "Referer": "https://www.goofish.com/",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    body, ctype = None, "image/jpeg"
+    for url in (target, u):
+        try:
+            r = HTTP_SESSION.get(url, timeout=10, headers=headers)
+            if r.status_code == 200 and r.content and len(r.content) <= 12 * 1024 * 1024:
+                ct = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ct.startswith("image/") or url != target:
+                    body, ctype = r.content, (ct if ct.startswith("image/") else "image/jpeg")
+                    break
+        except Exception:  # noqa: BLE001
+            continue
+    if body is None:
+        raise RuntimeError("falha ao baixar imagem")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        tmp = data_path + f".{threading.get_ident()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(body)
+        os.replace(tmp, data_path)
+        with open(type_path, "w", encoding="utf-8") as f:
+            f.write(ctype)
+    except Exception:  # noqa: BLE001
+        pass
+    return body, ctype
+
+SORTS_LOCAIS = ("relevance", "price", "-price", "deal")
+# ordenacoes e filtros que so o Goofish oficial aplica (parametros do site)
+SORTS_DIRETOS = ("reduce", "modify", "credit")
+QUICK_FILTERS = (
+    "filterPersonal", "filterAppraise", "filterFreePostage",
+    "filterHighLevelYxpSeller", "filterNew", "inspectedPhone",
+)
+QUICK_LOCAIS = ("filterFreePostage", "filterNew")
+
+
+def get_rate(session):
+    """Cotacao atual: {cny_brl (reais por yuan), usd_brl, fonte}."""
+    return compra.cotacao(lambda: bg.taxa_brl(session))
+
+
+def divisor_brl(session):
+    """buscar_goofish/goofish_direct calculam BRL = CNY / divisor."""
+    cny_brl = get_rate(session)["cny_brl"]
+    return 1.0 / cny_brl if cny_brl else None
+
+
+def guardar(itens):
+    """Anexa a analise do anuncio e guarda no cache em memoria."""
+    for item in itens:
+        compra.enriquecer(item)
+    with CACHE_LOCK:
+        for item in itens:
+            ITEM_CACHE[item["id"]] = item
+        if len(ITEM_CACHE) > ITEM_CACHE_MAX:
+            for k in list(ITEM_CACHE.keys())[: len(ITEM_CACHE) - ITEM_CACHE_MAX]:
+                ITEM_CACHE.pop(k, None)
+    return itens
+
+
+def build_items(raw, taxa, preco_min, preco_max):
+    filtros = SimpleNamespace(min=preco_min, max=preco_max)
+    itens, vistos = [], set()
+    for it in raw:
+        if it.get("platform") not in (None, "xianyu"):
+            continue
+        item = bg.montar_item(it, taxa, filtros)
+        if not item or item["id"] in vistos:
+            continue
+        vistos.add(item["id"])
+        # titulo completo (a descricao do anuncio vem junto do titulo na API)
+        item["descricao"] = bg.limpar_titulo(it.get("title"))
+        itens.append(item)
+    return guardar(itens)
+
+
+# ---------------------------------------------------------------------------
+# Filtro "Global / Hong Kong": somente versoes internacionais, sem modelo chines
+# ---------------------------------------------------------------------------
+def global_queries(q, max_bases=2):
+    """Consultas para achar versoes globais/HK no Xianyu (Xianyu exige todas as palavras)."""
+    q = (q or "").strip()
+    if not q:
+        return []
+    if compra.pede_versao_global(q):
+        return [q]
+    bases = [q]
+    try:
+        for v in bg.gerar_variantes(q, 4):
+            v = (v or "").strip()
+            if not v or v.lower() == q.lower():
+                continue
+            # evita variantes que so repetem o proprio termo (ex.: "荣耀Magic9 荣耀Magic9...")
+            if q.lower() in v.lower() and len(v) > len(q):
+                continue
+            if v not in bases:
+                bases.append(v)
+            if len(bases) >= max_bases:
+                break
+    except Exception:  # noqa: BLE001
+        pass
+    sufixos = ["港版", "国际版", "海外版"]
+    if re.search(r"[A-Za-z]", q):
+        sufixos.append("Global")
+    consultas = [q]
+    vistos = {q.lower()}
+    for base in bases:
+        for suf in sufixos:
+            if suf.lower() in base.lower():
+                continue
+            termo = f"{base} {suf}".strip()
+            if termo.lower() not in vistos:
+                vistos.add(termo.lower())
+                consultas.append(termo)
+    return consultas
+
+
+def _coletar_paralelo(fn, consultas, timeout=32, workers=4):
+    """Executa as consultas em paralelo e devolve (itens, erros) dentro da janela de tempo."""
+    itens, erros = [], []
+    if not consultas:
+        return itens, erros
+    ex = cf.ThreadPoolExecutor(max_workers=min(workers, len(consultas)))
+    try:
+        futs = [ex.submit(fn, termo) for termo in consultas]
+        cf.wait(futs, timeout=timeout)
+        # percorre na ordem das consultas para o resultado ser estavel
+        for f in futs:
+            if not f.done():
+                erros.append("tempo esgotado")
+                continue
+            try:
+                itens.extend(f.result() or [])
+            except Exception as e:  # noqa: BLE001
+                erros.append(str(e))
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    return itens, erros
+
+
+def goofish_hitnum(q):
+    """Contagem oficial do Goofish (anonima), com cache. Devolve None se falhar."""
+    now = time.time()
+    with CACHE_LOCK:
+        hit = GOOFISH_HIT_CACHE.get(q)
+    if hit and now - hit[0] < GOOFISH_HIT_TTL:
+        return hit[1]
+    try:
+        n = gd.hitnum(q, timeout=5)
+    except Exception:  # noqa: BLE001
+        return None
+    with CACHE_LOCK:
+        GOOFISH_HIT_CACHE[q] = (now, n)
+        if len(GOOFISH_HIT_CACHE) > 300:
+            for k in list(GOOFISH_HIT_CACHE.keys())[:100]:
+                GOOFISH_HIT_CACHE.pop(k, None)
+    return n
+
+
+def _hubbuy_raw(termo, page=1, zero_retries=2, timeout=20):
+    """Chamada crua ao Hubbuy com retry de zero transitorio; grava no cache."""
+    chave = (termo.lower(), page)
+    t0 = time.time()
+    erro, respondeu = None, False
+    for i in range(zero_retries + 1):
+        try:
+            raw = bg.buscar_pagina(
+                HTTP_SESSION, termo, pagina=page, canal=7, tentativas=1, timeout=timeout, silencioso=True
+            )
+            respondeu = True
+        except Exception as e:  # noqa: BLE001
+            raw, erro = [], e
+        if raw:
+            with CACHE_LOCK:
+                PAGE_CACHE[chave] = (time.time(), raw)
+                if len(PAGE_CACHE) > 200:
+                    for k in sorted(PAGE_CACHE, key=lambda k: PAGE_CACHE[k][0])[:50]:
+                        PAGE_CACHE.pop(k, None)
+            _page_cache_salvar()
+            return raw
+        if i >= zero_retries or time.time() - t0 >= 22:
+            break
+        time.sleep(1.0)
+    if erro and not respondeu:
+        raise erro
+    if respondeu and not erro:
+        # cache negativo curto (90s): evita repetir consultas que voltam vazias
+        with CACHE_LOCK:
+            PAGE_CACHE[chave] = (time.time() - (PAGE_TTL - 90), [])
+    return []
+
+
+def _refresh_page_bg(termo, page):
+    try:
+        _hubbuy_raw(termo, page, zero_retries=0, timeout=10)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_PREFETCH_LOCK = threading.Lock()
+_PREFETCH_ANDAMENTO = set()
+
+
+def _prefetch_pagina(termo, page):
+    """Aquece a proxima pagina em segundo plano (nao bloqueia a resposta atual)."""
+    chave = (termo.lower(), page)
+    with CACHE_LOCK:
+        hit = PAGE_CACHE.get(chave)
+        if hit and time.time() - hit[0] < PAGE_TTL:
+            return
+    with _PREFETCH_LOCK:
+        if chave in _PREFETCH_ANDAMENTO:
+            return
+        _PREFETCH_ANDAMENTO.add(chave)
+    try:
+        _hubbuy_raw(termo, page, zero_retries=0, timeout=10)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        with _PREFETCH_LOCK:
+            _PREFETCH_ANDAMENTO.discard(chave)
+
+
+def _fetch_hubbuy(termo, page=1, zero_retries=2, timeout=20):
+    """
+    Busca no Hubbuy com cache. Se a entrada estiver vencida (ate 1h), devolve o
+    resultado antigo na hora e atualiza em segundo plano (stale-while-revalidate).
+    """
+    chave = (termo.lower(), page)
+    with CACHE_LOCK:
+        hit = PAGE_CACHE.get(chave)
+    if hit:
+        idade = time.time() - hit[0]
+        if idade < PAGE_TTL:
+            return hit[1]
+        if hit[1] and idade < 3600:
+            threading.Thread(target=_refresh_page_bg, args=(termo, page), daemon=True).start()
+            return hit[1]
+    return _hubbuy_raw(termo, page, zero_retries, timeout)
+
+
+def _ler_params(params):
+    def texto(name, default=""):
+        return (params.get(name) or [default])[0].strip()
+
+    def numero(name):
+        try:
+            v = texto(name)
+            return float(v.replace(",", ".")) if v else None
+        except ValueError:
+            return None
+
+    def inteiro(name, default):
+        try:
+            return int(texto(name) or default)
+        except ValueError:
+            return default
+
+    def flag(name):
+        return texto(name) in ("1", "true", "sim")
+
+    sort = texto("sort", "relevance")
+    cond = texto("condicao").lower()
+    publicado = inteiro("publicado", 0)
+    cap_raw = texto("capacidade").upper().replace(" ", "")
+    capacidade = {"256GB": "256GB", "512GB": "512GB", "1TB": "1TB", "2TB": "2TB"}.get(
+        {"256G": "256GB", "512G": "512GB", "1T": "1TB", "2T": "2TB"}.get(cap_raw, cap_raw), ""
+    )
+    return SimpleNamespace(
+        q=texto("q"),
+        pmin=numero("min"),
+        pmax=numero("max"),
+        limit=max(1, min(inteiro("limit", 30), 60)),
+        page=max(1, inteiro("page", 1)),
+        sort=sort if sort in SORTS_LOCAIS + SORTS_DIRETOS else "relevance",
+        similares=flag("similares"),
+        global_=flag("global"),
+        cond=cond if cond in ("novo", "99", "95") else "",
+        ocultar_iscas=flag("ocultar_iscas"),
+        sem_alertas=flag("sem_alertas"),
+        so_daigou=flag("so_daigou"),
+        capacidade=capacidade,
+        publicado=publicado if publicado in (3, 7, 14) else 0,
+        quick=[f for f in texto("quick").split(",") if f in QUICK_FILTERS],
+    )
+
+
+def _buscar_direto(p, consultas, taxa):
+    """Goofish oficial. Devolve (itens, consulta_usada); levanta se tudo falhar."""
+    def um(termo):
+        return gd.search(
+            termo,
+            page=p.page,
+            rows_per_page=30,
+            taxa=taxa,
+            sort=p.sort,
+            publish_days=p.publicado,
+            quick_filters=p.quick,
+            price_min=p.pmin,
+            price_max=p.pmax,
+        )
+
+    if p.global_:
+        itens, erros = _coletar_paralelo(um, consultas)
+        if erros and not itens:
+            raise gd.GoofishError(erros[0])
+        return itens, consultas[0]
+    for termo in consultas:
+        itens = um(termo)
+        if itens:
+            return itens, termo
+    return [], consultas[0]
+
+
+def _variacoes_formato(q):
+    """Variacoes simples do termo para aumentar a chance de resposta rapida do Hubbuy."""
+    q = " ".join((q or "").split())
+    out = []
+    joined = re.sub(r"(?<=[A-Za-z])\s+(?=\d)", "", q)
+    if joined != q:
+        out.append(joined)
+    sep = re.sub(r"(?<=[A-Za-z])(?=\d)", " ", q)
+    if sep != q:
+        out.append(sep)
+    return out
+
+
+def _candidatos_busca(q, primaria, extras, limite=3):
+    cands = []
+
+    def add(x):
+        # remove tokens repetidos em sequencia (ex.: "日本 日本 代购" -> "日本 代购")
+        partes = []
+        for tok in str(x or "").split():
+            if not partes or partes[-1].lower() != tok.lower():
+                partes.append(tok)
+        x = " ".join(partes)
+        if x and x.lower() not in {c.lower() for c in cands}:
+            cands.append(x)
+
+    add(primaria)
+    add(q)
+    for base in list(cands):
+        for v in _variacoes_formato(base):
+            add(v)
+            if len(cands) >= limite:
+                return cands[:limite]
+    # fallback: ultimo token de modelo (ex.: "rtx 3060" -> "3060")
+    for base in [primaria, q]:
+        toks = [t for t in re.split(r"\s+", base) if t]
+        if len(toks) > 1:
+            last = toks[-1]
+            if len(last) >= 3 and any(ch.isdigit() for ch in last):
+                add(last)
+                if len(cands) >= limite:
+                    return cands[:limite]
+    for v in extras + bg.gerar_variantes(q, 4) + bg.gerar_variantes(primaria, 3):
+        add(v)
+        if len(cands) >= limite:
+            break
+    return cands[:limite]
+
+
+def _corrida_hubbuy(cands, page, deadline=10, timeout=11, hedge=4.0):
+    """Consultas em paralelo com 'hedge' escalonado: comeca so pela principal e
+    so dispara a proxima se ela demorar (menos carga no Hubbuy, mesma velocidade)."""
+    if not cands:
+        return None, None
+    ex = cf.ThreadPoolExecutor(max_workers=min(3, len(cands)))
+    pendentes, por_iniciar = {}, list(cands)[:3]
+    achado, erro, respondeu = None, None, False
+    fim = time.time() + deadline
+    proximo_hedge = 0.0
+
+    def lancar():
+        termo = por_iniciar.pop(0)
+        f = ex.submit(_fetch_hubbuy, termo, page, 0, timeout)
+        pendentes[f] = termo
+
+    try:
+        lancar()
+        proximo_hedge = time.time() + hedge
+        while time.time() < fim:
+            if not pendentes and not por_iniciar:
+                break
+            if por_iniciar and (not pendentes or time.time() >= proximo_hedge):
+                lancar()
+                proximo_hedge = time.time() + 3.0
+            espera = max(0.05, fim - time.time())
+            if por_iniciar and pendentes:
+                espera = max(0.05, min(espera, max(0.05, proximo_hedge - time.time())))
+            done, _ = cf.wait(
+                list(pendentes.keys()), timeout=espera, return_when=cf.FIRST_COMPLETED
+            )
+            if not done:
+                continue
+            for f in done:
+                termo = pendentes.pop(f)
+                try:
+                    raw = f.result() or []
+                    respondeu = True
+                except Exception as e:  # noqa: BLE001
+                    raw = []
+                    erro = str(e) or type(e).__name__
+                if raw and achado is None:
+                    achado = (termo, raw)
+            if achado:
+                break
+            if por_iniciar and not pendentes:
+                lancar()
+                proximo_hedge = time.time() + 3.0
+    finally:
+        for f in list(pendentes):
+            f.cancel()
+        ex.shutdown(wait=False, cancel_futures=True)
+    return achado, (None if (achado or respondeu) else erro)
+
+
+def _buscar_hubbuy(p, consultas, extras, taxa):
+    """Hubbuy (sem login). Devolve dict com itens crus e o que foi usado."""
+    r = {"itens": [], "tamanho": 0, "consulta": consultas[0], "variacoes": False, "erro": None}
+
+    if p.global_:
+        raw, erros = _coletar_paralelo(lambda t: _fetch_hubbuy(t, p.page, 1, 14), consultas)
+        r["itens"] = build_items(raw, taxa, None, None)
+        r["tamanho"] = len(raw)
+        r["erro"] = erros[0] if erros and not raw else None
+        return r
+
+    cands = _candidatos_busca(p.q, consultas[0], extras, limite=3)
+    achado, erro_msg = _corrida_hubbuy(cands, p.page, deadline=10, timeout=11, hedge=3.5)
+    if not achado and erro_msg:
+        # so tenta segunda chance se a primeira falhou de verdade (erro/timeout)
+        achado, erro_msg = _corrida_hubbuy(cands[:2], p.page, deadline=6, timeout=8, hedge=2.5)
+
+    raw = []
+    if achado:
+        termo, raw = achado
+        r["consulta"] = termo
+        r["variacoes"] = termo.lower() != p.q.lower()
+        if p.page <= 2:
+            threading.Thread(target=_prefetch_pagina, args=(termo, p.page + 1), daemon=True).start()
+    else:
+        r["erro"] = erro_msg
+
+    r["tamanho"] = len(raw)
+    r["itens"] = build_items(raw, taxa, None, None)
+
+    # "Buscar similares": junta variacoes da consulta na pagina 1
+    if p.similares and p.page == 1:
+        usadas = {r["consulta"].lower(), p.q.lower()}
+        variantes = [v for v in extras if v.lower() not in usadas][:3]
+        mais, _ = _coletar_paralelo(
+            lambda t: _fetch_hubbuy(t, 1, 0, 8), variantes, timeout=6, workers=3
+        )
+        novos = build_items(mais, taxa, None, None)
+        if novos:
+            r["itens"] += novos
+            r["variacoes"] = True
+    return r
+
+
+def filtrar(itens, p, direto):
+    """Aplica os filtros locais. Devolve (itens, contagem_de_ocultados)."""
+    ocultados = {"iscas": 0, "alertas": 0, "condicao": 0, "preco": 0, "global": 0, "frete": 0, "daigou": 0, "capacidade": 0}
+    saida, vistos = [], set()
+    for it in itens:
+        oid = str(it.get("id") or "")
+        if not oid or oid in vistos:
+            continue
+        vistos.add(oid)
+        preco = float(it.get("preco_cny") or 0)
+        if getattr(p, "so_daigou", False) and not it.get("daigou"):
+            ocultados["daigou"] += 1
+        elif getattr(p, "capacidade", "") and not compra.tem_versao(it, p.capacidade):
+            ocultados["capacidade"] += 1
+        elif p.global_ and not compra.is_global_item(it):
+            ocultados["global"] += 1
+        elif (p.pmin is not None and preco < p.pmin) or (p.pmax is not None and preco > p.pmax):
+            ocultados["preco"] += 1
+        elif p.ocultar_iscas and compra.nao_e_venda(it):
+            ocultados["iscas"] += 1
+        elif p.sem_alertas and it.get("alertas"):
+            ocultados["alertas"] += 1
+        elif not compra.combina_condicao(it, p.cond):
+            ocultados["condicao"] += 1
+        elif not direto and "filterNew" in p.quick and not compra.combina_condicao(it, "novo"):
+            ocultados["condicao"] += 1
+        elif not direto and "filterFreePostage" in p.quick and not it.get("frete_gratis"):
+            ocultados["frete"] += 1
+        else:
+            saida.append(it)
+    cap = getattr(p, "capacidade", "")
+
+    def preco_ord(x):
+        if cap:
+            pv = compra.preco_versao(x, cap)
+            if pv is not None:
+                return pv
+        return float(x.get("preco_cny") or 0)
+
+    if p.sort == "price":
+        saida.sort(key=lambda x: (preco_ord(x), x["id"]))
+    elif p.sort == "-price":
+        saida.sort(key=lambda x: (-preco_ord(x), x["id"]))
+    elif p.sort == "deal":
+        vals = sorted(preco_ord(x) for x in saida if preco_ord(x) > 0)
+        med = vals[len(vals) // 2] if vals else 0
+        saida.sort(key=lambda x: ((preco_ord(x) / med) if (med and preco_ord(x) > 0) else 9e9, x["id"]))
+    return saida, ocultados
+
+
+def do_search(params):
+    p = _ler_params(params)
+    if not p.q:
+        return {"error": "Informe o termo de busca."}, 400
+
+    session = bg.requests.Session()
+    info = get_rate(session)
+    taxa = 1.0 / info["cny_brl"] if info["cny_brl"] else None
+
+    # Traducao PT/EN -> ZH e candidatas de busca
+    cands, termos = tr.candidatos(p.q)
+    primaria = cands[0] if cands else p.q
+    extras = []
+    for v in cands[1:] + bg.gerar_variantes(p.q, 4) + bg.gerar_variantes(primaria, 3):
+        if v and v.lower() not in {primaria.lower(), p.q.lower()} and v not in extras:
+            extras.append(v)
+
+    if p.global_:
+        consultas = global_queries(primaria)
+        termo_contagem = primaria if compra.pede_versao_global(primaria) else f"{primaria} 港版"
+    else:
+        consultas = [primaria]
+        termo_contagem = primaria
+    with CACHE_LOCK:
+        _hit = GOOFISH_HIT_CACHE.get(termo_contagem)
+    total_em_cache = _hit[1] if (_hit and time.time() - _hit[0] < GOOFISH_HIT_TTL) else None
+    if not _hit or total_em_cache is None:
+        HIT_POOL.submit(goofish_hitnum, termo_contagem)
+
+    itens, fonte, goofish_erro = [], "hubbuy", None
+    consulta_usada, usou_variacoes, tamanho = primaria, False, 0
+
+    # 1) Goofish oficial se ha cookie de login (`unb`) ou GOOFISH_FORCE_DIRECT=1
+    if gd.available():
+        diretas = list(consultas)
+        if not p.global_ and primaria.lower() != p.q.lower():
+            diretas.append(p.q)
+        try:
+            itens, consulta_usada = _buscar_direto(p, diretas, taxa)
+            guardar(itens)
+            tamanho = len(itens)
+            fonte = "goofish"
+        except Exception as e:  # noqa: BLE001
+            goofish_erro = str(e)
+
+    # 2) Fallback: Hubbuy (funciona sem login a partir do Brasil)
+    if fonte != "goofish":
+        r = _buscar_hubbuy(p, consultas, extras, taxa)
+        itens, tamanho = r["itens"], r["tamanho"]
+        consulta_usada, usou_variacoes = r["consulta"], r["variacoes"]
+        if not itens and r["erro"]:
+            return {"error": f"O Hubbuy não respondeu: {r['erro']}"}, 502
+
+    direto = fonte == "goofish"
+    compra.marcar_precos_fora_do_padrao(itens)
+    itens, ocultados = filtrar(itens, p, direto)
+
+    ignorados = []
+    if not direto:
+        ignorados += [f for f in p.quick if f not in QUICK_LOCAIS]
+        if p.sort in SORTS_DIRETOS:
+            ignorados.append(p.sort)
+        if p.publicado:
+            ignorados.append("publicado")
+
+    has_more = tamanho >= 15 or len(itens) > p.limit
+    itens = itens[: p.limit]
+    total_oficial = total_em_cache
+
+    return {
+        "query": p.q,
+        "itens": itens,
+        "cny_brl": info["cny_brl"],
+        "total": len(itens),
+        "fonte": fonte,
+        "goofish_total": total_oficial,
+        "goofish_erro": goofish_erro,
+        "consulta_usada": consulta_usada,
+        "consulta_traduzida": primaria if primaria.lower() != p.q.lower() else None,
+        "usou_similares": usou_variacoes,
+        "termos": termos,
+        "has_more": has_more,
+        "ocultados": ocultados,
+        "filtros_ignorados": ignorados,
+        "filtro_global": p.global_,
+        "consultas_globais": consultas if p.global_ else [],
+    }, 200
+
+
+def do_similar(params):
+    oid = (params.get("id") or [""])[0].strip()
+    if not oid:
+        return {"error": "Informe o id do item."}, 400
+
+    title = (params.get("title") or [""])[0].strip()
+    try:
+        price = float((params.get("price") or ["0"])[0].replace(",", ".") or 0)
+    except ValueError:
+        price = 0.0
+    try:
+        limit = max(1, min(int((params.get("limit") or ["24"])[0]), 60))
+    except ValueError:
+        limit = 24
+    refresh = (params.get("refresh") or ["0"])[0] in ("1", "true")
+
+    cached_item = None
+    with CACHE_LOCK:
+        cached_item = ITEM_CACHE.get(oid)
+    if cached_item and not title:
+        title = cached_item.get("descricao") or cached_item.get("titulo") or ""
+        if not price:
+            price = cached_item.get("preco_cny") or 0.0
+    if not title:
+        return {
+            "error": "Nao sei o titulo desse item. Busque pelo termo primeiro ou passe title/preco na URL."
+        }, 404
+
+    cache_key = (oid, title[:80], round(price, 2), limit)
+    now = time.time()
+    if not refresh:
+        with CACHE_LOCK:
+            hit = SIMILAR_CACHE.get(cache_key)
+        if hit and now - hit[0] < SIMILAR_TTL:
+            return hit[1], 200
+
+    session = bg.requests.Session()
+    taxa = divisor_brl(session)
+
+    fonte = "hubbuy"
+    goofish_erro = None
+
+    # 1) Similares oficiais do Goofish (mtop.taobao.idle.item.web.recommend.list)
+    if gd.available():
+        try:
+            diretos, vistos = [], set()
+            paginas = max(1, min(3, (limit + 29) // 30))
+            for pg in range(1, paginas + 1):
+                lote = gd.recommend(oid, page=pg, page_size=30, taxa=taxa)
+                for x in lote:
+                    if x["id"] == str(oid) or x["id"] in vistos:
+                        continue
+                    vistos.add(x["id"])
+                    diretos.append(x)
+                if len(lote) < 30:
+                    break
+            if diretos:
+                base = sim.extract(title)
+                info = {
+                    "brand": base.get("brand"),
+                    "zh": base.get("zh"),
+                    "core": base.get("core"),
+                    "queries": [],
+                }
+                itens = guardar(diretos[:limit])
+                fonte = "goofish"
+                result = {
+                    "id": oid,
+                    "itens": itens,
+                    "base": info,
+                    "total": len(itens),
+                    "fonte": fonte,
+                    "goofish_erro": None,
+                }
+                with CACHE_LOCK:
+                    SIMILAR_CACHE[cache_key] = (now, result)
+                return result, 200
+        except Exception as e:  # noqa: BLE001
+            goofish_erro = str(e)
+
+    # 2) Fallback: similares por variacoes de busca no Hubbuy (similar.py)
+    itens, info = sim.find_similar(
+        oid,
+        title,
+        price,
+        limit=limit,
+        taxa=taxa,
+        montar_item=bg.montar_item,
+    )
+    guardar(itens)
+
+    result = {
+        "id": oid,
+        "itens": itens,
+        "base": info,
+        "total": len(itens),
+        "fonte": fonte,
+        "goofish_erro": goofish_erro,
+    }
+    with CACHE_LOCK:
+        SIMILAR_CACHE[cache_key] = (now, result)
+        if len(SIMILAR_CACHE) > 300:
+            for k in list(SIMILAR_CACHE.keys())[:100]:
+                SIMILAR_CACHE.pop(k, None)
+    return result, 200
+
+
+def do_feed(params):
+    try:
+        page = max(1, min(int((params.get("page") or ["1"])[0]), 5))
+    except ValueError:
+        page = 1
+    info = get_rate(bg.requests.Session())
+    taxa = 1.0 / info["cny_brl"] if info["cny_brl"] else None
+    try:
+        itens = guardar(gd.feed(page=page, taxa=taxa))
+    except gd.GoofishError as e:
+        return {"error": f"Feed do Goofish: {e}"}, 502
+    return {
+        "itens": itens,
+        "cny_brl": info["cny_brl"],
+        "total": len(itens),
+        "fonte": "goofish",
+        "pagina": page,
+    }, 200
+
+
+def do_hitnum(params):
+    q = (params.get("q") or [""])[0].strip()
+    if not q:
+        return {"error": "Informe o termo de busca."}, 400
+    n = goofish_hitnum(q)
+    if n is None:
+        return {"error": "Nao foi possivel consultar a contagem no Goofish."}, 502
+    return {"query": q, "total": n, "fonte": "goofish"}, 200
+
+
+def do_suggest(params):
+    q = (params.get("q") or [""])[0].strip()
+    if not q:
+        return {"error": "Informe o termo de busca."}, 400
+    try:
+        sugestoes = gd.suggest(q)
+    except gd.GoofishError as e:
+        return {"error": f"Sugestoes do Goofish: {e}"}, 502
+    return {"query": q, "sugestoes": sugestoes, "fonte": "goofish"}, 200
+
+
+def do_link(params):
+    texto = (params.get("texto") or [""])[0].strip()[:2000]
+    if not texto:
+        return {"error": "Cole um link ou código do anúncio."}, 400
+    oid = compra.extrair_id(texto)
+    if not oid:
+        return {
+            "error": "Não achei o código do anúncio. Cole o link do Goofish, do CSSBuy "
+            "ou o link m.tb.cn do botão compartilhar do app."
+        }, 404
+    with CACHE_LOCK:
+        item = ITEM_CACHE.get(oid)
+    return {
+        "id": oid,
+        "url_goofish": f"https://www.goofish.com/item?id={oid}",
+        "url_cssbuy": f"https://www.cssbuy.com/item-xianyu-{oid}.html",
+        "item": item,
+    }, 200
+
+
+def do_item(params):
+    """Detalhe completo do anuncio: galeria de fotos, vendedor, descricao."""
+    oid = (params.get("id") or [""])[0].strip()
+    if not oid:
+        return {"error": "Informe o id do item."}, 400
+    refresh = (params.get("refresh") or ["0"])[0] in ("1", "true")
+    now = time.time()
+    with CACHE_LOCK:
+        cached = ITEM_CACHE.get(oid)
+        hit = ITEM_DETAIL_CACHE.get(oid)
+    if hit and not refresh and now - hit[0] < ITEM_DETAIL_TTL:
+        return {"item": hit[1], "fonte": "goofish", "login_required": False}, 200
+
+    erro = None
+    login_required = False
+    session = bg.requests.Session()
+    info = get_rate(session)
+    cny_brl = info.get("cny_brl") if isinstance(info, dict) else None
+    taxa = (1.0 / cny_brl) if cny_brl else None
+
+    def _devolver(det, fonte="goofish"):
+        if cached:
+            merged = dict(cached)
+            for k, v in det.items():
+                if v not in (None, "", [], {}):
+                    merged[k] = v
+            det = merged
+        if not det.get("imagens"):
+            det["imagens"] = [det.get("imagem")] if det.get("imagem") else []
+        try:
+            versoes = compra.extrair_versoes(
+                det.get("descricao") or det.get("titulo") or "",
+                det.get("preco_cny"),
+                det.get("titulo") or "",
+            )
+            if versoes:
+                det["versoes"] = versoes
+            capacidades = compra.extrair_capacidades(det.get("descricao") or det.get("titulo") or "")
+            if capacidades:
+                det["capacidades"] = capacidades
+        except Exception:  # noqa: BLE001
+            pass
+        with CACHE_LOCK:
+            ITEM_CACHE[oid] = det
+            ITEM_DETAIL_CACHE[oid] = (now, det)
+        return {
+            "item": det,
+            "fonte": fonte,
+            "login_required": False,
+            "imagens_completas": len(det.get("imagens") or []) > 1,
+        }, 200
+
+    # 1) Detalhe publico (funciona sem login e traz todas as fotos: itemDO.imageInfos)
+    try:
+        det = gd.detail_public(oid, taxa=taxa)
+        if det:
+            return _devolver(det)
+    except gd.GoofishError as e:
+        erro = str(e)
+    except Exception as e:  # noqa: BLE001
+        erro = str(e)
+
+    # 2) Com login, tenta o detalhe oficial completo como complemento
+    if gd.available():
+        try:
+            det = gd.detail(oid, taxa=taxa)
+            if det:
+                return _devolver(det)
+        except gd.GoofishLoginRequired as e:
+            login_required = True
+            erro = str(e)
+        except Exception as e:  # noqa: BLE001
+            erro = str(e)
+
+    if cached:
+        item = dict(cached)
+        if not item.get("imagens"):
+            item["imagens"] = [item.get("imagem")] if item.get("imagem") else []
+        return {
+            "item": item,
+            "fonte": "cache",
+            "login_required": login_required,
+            "aviso": erro or "Não foi possível carregar o detalhe agora.",
+        }, 200
+
+    return {
+        "error": "Detalhe indisponível agora. Busque o anúncio primeiro para carregá-lo no cache."
+    }, 404
+
+
+def do_message(payload):
+    """Envia mensagem ao vendedor via Playwright (goofish_im.js). Exige login."""
+    oid = str(payload.get("id") or "").strip()
+    seller_id = str(payload.get("seller_id") or "").strip()
+    texto = str(payload.get("texto") or payload.get("text") or "").strip()
+    if not oid or not texto:
+        return {"error": "Informe o item e a mensagem."}, 400
+    if len(texto) > 500:
+        return {"error": "Mensagem muito longa (máximo 500 caracteres)."}, 400
+
+    if not gd.has_login():
+        return {
+            "error": "login_required",
+            "detail": "O envio automático precisa da sua sessão logada no Goofish. Rode `node goofish_login.js` e escaneie o QR code no app Xianyu. Enquanto isso, use “Abrir conversa” no seu navegador já logado.",
+            "item_id": oid,
+            "seller_id": seller_id,
+        }, 401
+
+    if not seller_id:
+        try:
+            det = gd.detail(oid, taxa=None)
+            seller_id = str(det.get("seller_id") or "")
+        except Exception as e:  # noqa: BLE001
+            return {"error": f"Não consegui obter o id do vendedor: {e}"}, 502
+    if not seller_id:
+        return {"error": "Não consegui identificar o vendedor deste anúncio."}, 400
+
+    script = os.path.join(BASE, "goofish_im.js")
+    node = shutil.which("node") or "node"
+    try:
+        proc = subprocess.run(
+            [node, script, oid, seller_id, texto],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+    except subprocess.TimeoutExpired:
+        return {"error": "Tempo esgotado ao enviar a mensagem."}, 504
+
+    data = {}
+    for line in reversed((proc.stdout or "").strip().splitlines()):
+        try:
+            data = json.loads(line)
+            break
+        except ValueError:
+            continue
+    if not data:
+        data = {"ok": False, "error": (proc.stderr or "sem resposta do script")[:300]}
+
+    if data.get("ok"):
+        return {
+            "ok": True,
+            "enviado": texto,
+            "seller_id": seller_id,
+            "verificado": bool(data.get("verificado")),
+        }, 200
+    if data.get("error") == "login_required":
+        return {"error": "login_required", "detail": data.get("detail") or "Login necessário."}, 401
+    return {"error": data.get("error") or "Falha ao enviar a mensagem", "detail": data.get("detail")}, 502
+
+
+def do_translate(params=None, payload=None):
+    """Traduz um texto ou lote (ZH<->PT) usando auto_tradutor com cache."""
+    if payload is not None:
+        textos = payload.get("textos")
+        if textos is None and "texto" in payload:
+            textos = [payload.get("texto")]
+        de = str(payload.get("de") or payload.get("from") or "zh-CN")
+        para = str(payload.get("para") or payload.get("to") or "pt")
+    else:
+        params = params or {}
+        textos = params.get("textos") or []
+        if not textos:
+            textos = [(params.get("texto") or [""])[0]]
+        de = (params.get("de") or params.get("from") or ["zh-CN"])[0]
+        para = (params.get("para") or params.get("to") or ["pt"])[0]
+    if isinstance(textos, str):
+        textos = [textos]
+    if not isinstance(textos, list) or not textos:
+        return {"error": "Informe texto ou textos para traduzir."}, 400
+    textos = ["" if t is None else str(t) for t in textos[:40]]
+    if not any(t.strip() for t in textos):
+        return {"error": "Informe texto ou textos para traduzir."}, 400
+    de = de if de in ("zh-CN", "zh", "pt", "en") else "zh-CN"
+    para = para if para in ("zh-CN", "zh", "pt", "en") else "pt"
+    if sum(len(t) for t in textos) > 20000:
+        return {"error": "Muitos textos de uma vez (máximo ~20 mil caracteres)."}, 400
+    try:
+        traducoes = autotr.traduzir_lote(textos, de=de, para=para)
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"Falha ao traduzir: {e}"}, 502
+    return {"traducoes": traducoes, "de": de, "para": para, "provedor": autotr.PROVEDOR}, 200
+
+
+# ---------------------------------------------------------------------------
+# Watchlist (Minha lista) + verificacao de precos / alertas
+# ---------------------------------------------------------------------------
+WATCH_FILE = os.environ.get(
+    "GOOFISH_WATCHLIST", os.path.join(os.path.expanduser("~"), ".cache", "goofish-br", "watchlist.json")
+)
+WATCH_ALERTS_FILE = os.environ.get(
+    "GOOFISH_WATCH_ALERTS", os.path.join(os.path.expanduser("~"), ".cache", "goofish-br", "watch_alerts.json")
+)
+WATCH_INTERVAL = int(os.environ.get("GOOFISH_WATCH_INTERVAL", "1200") or 1200)
+WATCH_LOCK = threading.Lock()
+WATCH_BG_STARTED = False
+
+
+def _arquivo_json_load(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            v = json.load(f)
+        return v if isinstance(v, type(default)) else default
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def _arquivo_json_save(path, obj):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _watch_load():
+    with WATCH_LOCK:
+        return _arquivo_json_load(WATCH_FILE, {})
+
+
+def _watch_save(data):
+    with WATCH_LOCK:
+        _arquivo_json_save(WATCH_FILE, data)
+
+
+def _alerts_load():
+    with WATCH_LOCK:
+        return _arquivo_json_load(WATCH_ALERTS_FILE, [])
+
+
+def _alerts_save(alertas):
+    with WATCH_LOCK:
+        _arquivo_json_save(WATCH_ALERTS_FILE, alertas[-100:])
+
+
+def _enviar_webhook(url, texto):
+    if not url or not str(url).startswith(("http://", "https://")):
+        return
+    try:
+        if "discord.com/api/webhooks" in url:
+            HTTP_SESSION.post(url, json={"content": texto}, timeout=8)
+        elif "api.telegram.org" in url:
+            HTTP_SESSION.get(url, params={"text": texto}, timeout=8)
+        else:
+            HTTP_SESSION.post(
+                url, data=texto.encode("utf-8"), headers={"Content-Type": "text/plain; charset=utf-8"}, timeout=8
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _versoes_do_item(det):
+    versoes = det.get("versoes")
+    if not isinstance(versoes, list) or not versoes:
+        try:
+            versoes = compra.extrair_versoes(
+                det.get("descricao") or det.get("titulo") or "", det.get("preco_cny"), det.get("titulo") or ""
+            )
+        except Exception:  # noqa: BLE001
+            versoes = []
+    return versoes
+
+
+def check_watchlist(itens=None, notify=True):
+    """Verifica precos/estoque dos itens salvos e gera alertas (com webhook opcional)."""
+    w = _watch_load()
+    lista = itens if isinstance(itens, list) else (w.get("itens") or [])
+    webhook = w.get("webhook") or os.environ.get("GOOFISH_WEBHOOK_URL") or ""
+    alertas_novos, resultados, novos_itens = [], [], []
+    for item in lista[:30]:
+        if not isinstance(item, dict):
+            continue
+        oid = str(item.get("id") or "").strip()
+        if not oid:
+            continue
+        atual = dict(item)
+        msg, tipo, antes_f, depois, rot = None, "ok", None, None, str(atual.get("rotulo") or "")
+        try:
+            det = gd.detail_public(oid, taxa=None)
+            versoes = _versoes_do_item(det)
+            preco_v = compra.preco_versao({"versoes": versoes}, rot) if rot else None
+            base = det.get("preco_cny")
+            try:
+                base = float(base) if base is not None else None
+            except (TypeError, ValueError):
+                base = None
+            depois = preco_v if preco_v is not None else base
+            antes = atual.get("preco")
+            try:
+                antes_f = float(antes) if antes is not None else None
+            except (TypeError, ValueError):
+                antes_f = None
+            if antes_f is not None and depois is not None and depois < antes_f - 0.01:
+                tipo = "baixou"
+                msg = f"⬇ Baixou ¥{antes_f:.0f} → ¥{depois:.0f}: {atual.get('titulo', '')[:60]}"
+            elif antes_f is not None and depois is not None and depois > antes_f + 0.01:
+                tipo = "subiu"
+                msg = f"⬆ Subiu ¥{antes_f:.0f} → ¥{depois:.0f}: {atual.get('titulo', '')[:60]}"
+            capac_novas = compra.extrair_capacidades(det.get("descricao") or det.get("titulo") or "")
+            atual_caps = {"versoes": atual.get("versoes") or [], "capacidades": atual.get("capacidades") or []}
+            novas_caps = {"versoes": versoes, "capacidades": capac_novas}
+            if tipo == "ok" and rot and not compra.tem_versao(atual_caps, rot) and compra.tem_versao(novas_caps, rot):
+                tipo = "versao"
+                msg = f"✅ {rot} disponível agora: {atual.get('titulo', '')[:60]}"
+            atual.update(
+                {
+                    "preco": depois if depois is not None else atual.get("preco"),
+                    "preco_base": base,
+                    "versoes": versoes,
+                    "capacidades": capac_novas,
+                    "status": "ok",
+                    "verificado_em": int(time.time()),
+                    "erro": "",
+                }
+            )
+            if not atual.get("titulo") and det.get("titulo"):
+                atual["titulo"] = det.get("titulo")
+            if rot and depois is not None:
+                atual["preco_versao"] = depois
+            resultados.append(
+                {
+                    "id": oid,
+                    "status": "ok",
+                    "preco": depois,
+                    "preco_base": base,
+                    "tipo": tipo,
+                    "mensagem": msg or "",
+                    "rotulo": rot,
+                    "versoes": versoes,
+                    "capacidades": capac_novas,
+                }
+            )
+        except gd.GoofishError as e:
+            texto = str(e)
+            removido = "DEL_NOT_FOUND" in texto or "不存在" in texto
+            atual.update(
+                {"status": "removido" if removido else "erro", "verificado_em": int(time.time()), "erro": texto[:200]}
+            )
+            msg = ("❌ Anúncio removido/indisponível: " if removido else "⚠ Falha ao verificar: ") + str(
+                atual.get("titulo", "")
+            )[:60]
+            tipo = atual["status"]
+            resultados.append({"id": oid, "status": tipo, "tipo": tipo, "mensagem": msg, "erro": texto[:200]})
+            if removido:
+                alertas_novos.append(
+                    {"ts": int(time.time()), "id": oid, "titulo": atual.get("titulo", ""), "tipo": "removido", "texto": msg}
+                )
+        except Exception as e:  # noqa: BLE001
+            atual.update({"status": "erro", "verificado_em": int(time.time()), "erro": str(e)[:200]})
+            msg = "⚠ Falha ao verificar: " + str(e)[:80]
+            tipo = "erro"
+            resultados.append({"id": oid, "status": "erro", "tipo": "erro", "mensagem": msg, "erro": str(e)[:200]})
+        if msg and tipo in ("baixou", "subiu", "versao"):
+            alertas_novos.append(
+                {
+                    "ts": int(time.time()),
+                    "id": oid,
+                    "titulo": atual.get("titulo", ""),
+                    "tipo": tipo,
+                    "texto": msg,
+                    "rotulo": rot,
+                    "antes": antes_f,
+                    "depois": depois,
+                }
+            )
+        novos_itens.append(atual)
+    w["itens"] = novos_itens
+    w["ultimo_check"] = int(time.time())
+    _watch_save(w)
+    if alertas_novos:
+        atuais = _alerts_load()
+        atuais.extend(alertas_novos)
+        _alerts_save(atuais)
+        if notify and webhook:
+            for a in alertas_novos:
+                _enviar_webhook(webhook, a.get("texto", ""))
+    return {"itens": novos_itens, "resultados": resultados, "alertas": alertas_novos}
+
+
+def do_watchlist(params=None, payload=None):
+    if payload is not None:
+        acao = str(payload.get("acao") or "")
+        if acao in ("check", "verificar"):
+            if isinstance(payload.get("itens"), list):
+                atual = _watch_load()
+                _watch_save(
+                    {
+                        "itens": payload["itens"][:50],
+                        "webhook": str(payload.get("webhook") or atual.get("webhook") or ""),
+                        "intervalo": atual.get("intervalo") or WATCH_INTERVAL,
+                        "ultimo_check": atual.get("ultimo_check", 0),
+                    }
+                )
+            return check_watchlist(), 200
+        if acao in ("ler", "clear-alerts"):
+            _alerts_save([])
+            return {"ok": True, "alertas": []}, 200
+        itens = payload.get("itens")
+        if not isinstance(itens, list):
+            return {"error": "Informe itens (lista)."}, 400
+        atual = _watch_load()
+        limpos = []
+        for it in itens[:50]:
+            if not isinstance(it, dict):
+                continue
+            oid = str(it.get("id") or "").strip()
+            if not oid:
+                continue
+            limpo = {"id": oid}
+            for k in ("titulo", "rotulo", "preco", "preco_base", "preco_versao", "versoes", "loja", "imagem", "condicao"):
+                if it.get(k) is not None:
+                    limpo[k] = it[k]
+            limpos.append(limpo)
+        try:
+            intervalo = int(payload.get("intervalo") or atual.get("intervalo") or WATCH_INTERVAL)
+        except (TypeError, ValueError):
+            intervalo = atual.get("intervalo") or WATCH_INTERVAL
+        atual.update(
+            {
+                "itens": limpos,
+                "webhook": str(payload.get("webhook") if payload.get("webhook") is not None else atual.get("webhook") or "")[:500],
+                "intervalo": max(60, min(intervalo, 86400)),
+            }
+        )
+        _watch_save(atual)
+        return {"ok": True, "itens": limpos, "alertas": _alerts_load(), "intervalo": atual["intervalo"]}, 200
+    w = _watch_load()
+    return {
+        "itens": w.get("itens") or [],
+        "alertas": _alerts_load(),
+        "webhook": bool(w.get("webhook") or os.environ.get("GOOFISH_WEBHOOK_URL")),
+        "intervalo": w.get("intervalo") or WATCH_INTERVAL,
+        "ultimo_check": w.get("ultimo_check", 0),
+    }, 200
+
+
+def _watch_bg_loop():
+    time.sleep(20)
+    while True:
+        try:
+            w = _watch_load()
+            itens = w.get("itens") or []
+            if itens:
+                try:
+                    intervalo = int(w.get("intervalo") or WATCH_INTERVAL or 1200)
+                except (TypeError, ValueError):
+                    intervalo = 1200
+                if time.time() - int(w.get("ultimo_check") or 0) >= max(60, intervalo):
+                    check_watchlist(itens)
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(30)
+
+
+def _iniciar_watch_bg():
+    global WATCH_BG_STARTED
+    if WATCH_BG_STARTED or os.environ.get("GOOFISH_WATCH_BG") == "0":
+        return
+    WATCH_BG_STARTED = True
+    threading.Thread(target=_watch_bg_loop, daemon=True).start()
+
+
+def do_image_search(payload):
+    """Busca por imagem no Hubbuy (experimental; o Xianyu pode retornar vazio)."""
+    b64 = str(payload.get("imageBase64") or "").strip()
+    url = str(payload.get("imageUrl") or "").strip()
+    if not b64 and not url:
+        return {"error": "Envie uma imagem ou informe a URL de uma imagem."}, 400
+    if url and not re.match(r"^https?://", url, re.I):
+        return {"error": "URL de imagem inválida."}, 400
+    if b64.startswith("data:"):
+        b64 = b64.split(",", 1)[-1]
+    if b64 and len(b64) > 4 * 1024 * 1024:
+        return {"error": "Imagem muito grande (máximo ~3 MB)."}, 400
+    body = {"channel": 7, "pageId": 1, "pageSize": 20}
+    if b64:
+        body["imageBase64"] = b64
+    else:
+        body["imageUrl"] = url
+    try:
+        headers = bg._headers() if hasattr(bg, "_headers") else {"Content-Type": "application/json"}
+        r = HTTP_SESSION.post(
+            "https://api.hubbuy.com/hubbuy_order/pub/get/goods/list", headers=headers, json=body, timeout=35
+        )
+        d = r.json()
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"Falha na busca por imagem: {e}"}, 502
+    if d.get("code") != 0:
+        return {"error": f"Hubbuy: {d.get('msg') or 'erro'}"}, 502
+    raw = (d.get("data") or {}).get("list") or []
+    info = get_rate(HTTP_SESSION)
+    taxa = 1.0 / info["cny_brl"] if info.get("cny_brl") else None
+    itens = build_items(raw, taxa, None, None) if raw else []
+    return {
+        "itens": itens,
+        "total": len(itens),
+        "fonte": "hubbuy",
+        "aviso": None
+        if itens
+        else "O Hubbuy não retornou resultados para busca por imagem no Xianyu agora (limitação do provedor). Tente descrever o produto na busca por texto.",
+    }, 200
+
+
+def do_status(params=None):
+    st = gd.status()
+    return {
+        "goofish": st,
+        "busca": "goofish" if st.get("direct_available") else "hubbuy",
+        "similares": "goofish" if st.get("direct_available") else "hubbuy",
+        "feed": "goofish",
+        "detalhe": "goofish" if st.get("direct_available") else "foto_principal",
+        "mensagem": "goofish_im" if st.get("direct_available") else "deep_link",
+    }, 200
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "GoofishBR/2.1"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        print("[%s] %s" % (self.log_date_time_string(), fmt % args))
+
+    def _aceita_gzip(self):
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
+    def _json(self, obj, status=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        use_gz = len(body) > 1024 and self._aceita_gzip()
+        if use_gz:
+            body = gzip.compress(body, compresslevel=5)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _serve_img(self, params):
+        u = (params.get("u") or params.get("url") or [""])[0].strip()
+        w = (params.get("w") or ["0"])[0]
+        if not u or not _img_url_permitida(u):
+            return self._json({"error": "url de imagem inválida"}, 400)
+        try:
+            body, ctype = _img_buscar(u, w)
+        except Exception:  # noqa: BLE001
+            return self._json({"error": "imagem indisponível"}, 404)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "public, max-age=604800, immutable")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_POST(self):  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = urllib.parse.unquote(parsed.path)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:  # noqa: BLE001
+            return self._json({"error": "JSON inválido"}, 400)
+        if path == "/api/message":
+            try:
+                obj, status = do_message(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/translate":
+            try:
+                obj, status = do_translate(payload=payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/image-search":
+            try:
+                obj, status = do_image_search(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/watchlist":
+            try:
+                obj, status = do_watchlist(payload=payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        return self._json({"error": "nao encontrado"}, 404)
+
+    def do_GET(self):  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = urllib.parse.unquote(parsed.path)
+        params = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/api/img":
+            return self._serve_img(params)
+
+        rotas = {
+            "/api/search": do_search,
+            "/api/similar": do_similar,
+            "/api/item": do_item,
+            "/api/translate": do_translate,
+            "/api/feed": do_feed,
+            "/api/hitnum": do_hitnum,
+            "/api/suggest": do_suggest,
+            "/api/link": do_link,
+            "/api/watchlist": do_watchlist,
+            "/api/status": do_status,
+            "/api/rate": lambda _p: (get_rate(bg.requests.Session()), 200),
+        }
+        if path in rotas:
+            try:
+                obj, status = rotas[path](params)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+
+        if path in ("/", ""):
+            path = "/index.html"
+        target = os.path.normpath(os.path.join(PUBLIC, path.lstrip("/")))
+        if not target.startswith(PUBLIC + os.sep) or not os.path.isfile(target):
+            return self._json({"error": "nao encontrado"}, 404)
+
+        ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+            ctype += "; charset=utf-8"
+        try:
+            st = os.stat(target)
+        except OSError:
+            return self._json({"error": "nao encontrado"}, 404)
+        etag = f'"{int(st.st_mtime)}-{st.st_size}"'
+        cache_ctl = (
+            "no-cache"
+            if os.path.basename(target) in ("index.html", "sw.js", "manifest.webmanifest", "app.js", "styles.css")
+            else "public, max-age=300"
+        )
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_ctl)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        with open(target, "rb") as f:
+            data = f.read()
+        use_gz = (
+            len(data) > 1024
+            and self._aceita_gzip()
+            and (ctype.startswith("text/") or ctype.startswith("application/javascript"))
+        )
+        if use_gz:
+            data = gzip.compress(data, compresslevel=5)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("ETag", etag)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache_ctl)
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Servidor local do Goofish BR")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8787)
+    args = ap.parse_args()
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    _iniciar_watch_bg()
+    print(f"Goofish BR rodando em http://{args.host}:{args.port}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nEncerrando...")
+
+
+if __name__ == "__main__":
+    main()
