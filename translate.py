@@ -426,6 +426,26 @@ def _ram_variantes(original):
     return out
 
 
+def _gpu_laptop_variantes(original):
+    """Para buscas de notebook/laptop com GPU (ex.: 'laptop rtx4090'), prioriza os formatos
+    com mais anuncios no Xianyu ('4090 笔记本' tem >2x mais que '笔记本 rtx4090')."""
+    norm = _normalizar_unidades(normalizar(original))
+    if not re.search(r"\b(?:laptop|notebook|gaming\s*laptop|笔记本|游戏本)\b", norm, re.I):
+        return []
+    m_gpu = re.search(r"\b(rtx|gtx)?\s*([2345]0[56789]0(?:\s*ti)?)\b", norm, re.I)
+    if not m_gpu:
+        return []
+    prefixo = (m_gpu.group(1) or "rtx").upper()
+    modelo = re.sub(r"\s+", "", m_gpu.group(2)).upper()
+    out = []
+    _add_unico(out, f"{modelo} 笔记本")
+    _add_unico(out, f"{modelo} 游戏本")
+    _add_unico(out, f"{prefixo}{modelo} 笔记本")
+    _add_unico(out, f"{prefixo}{modelo} 游戏本")
+    _add_unico(out, f"{prefixo} {modelo} 笔记本")
+    return out
+
+
 def traduzir(q):
     """Retorna (consulta_traduzida, termos_para_destaque) — offline/instantâneo."""
     original = (q or "").strip()
@@ -434,6 +454,9 @@ def traduzir(q):
     if ram_vars:
         # No Xianyu/Hubbuy, "内存 ddr5 4800 32 gb" zera; "DDR5 4800 32G" retorna dezenas de milhares
         return ram_vars[0], _extrair_termos(original, ram_vars[0])
+    gpu_vars = _gpu_laptop_variantes(original)
+    if gpu_vars:
+        return gpu_vars[0], _extrair_termos(original, " ".join(gpu_vars[:3]))
     subst = _aplicar_phrases(norm)
     palavras = subst.split()
 
@@ -477,6 +500,12 @@ def candidatos(q):
         cands = list(ram_vars)
         _add_unico(cands, original)
         return cands, termos
+    gpu_vars = _gpu_laptop_variantes(original)
+    if gpu_vars:
+        termos = _extrair_termos(original, " ".join(gpu_vars[:3]))
+        cands = list(gpu_vars)
+        _add_unico(cands, original)
+        return cands, termos
 
     traduzida, termos = traduzir(original)
 
@@ -516,6 +545,15 @@ def candidatos_ampliados(q, tradutor_fn=None, ampliar=False, idioma="auto"):
             "traducao_remota": False,
             "traducao_en": None,
             "traduzida_zh": ram_vars[0] if ram_vars[0].lower() != original.lower() else None,
+        }
+    gpu_vars = _gpu_laptop_variantes(original)
+    if gpu_vars:
+        return {
+            "cands": gpu_vars + ([original] if original.lower() not in {c.lower() for c in gpu_vars} else []),
+            "termos": _extrair_termos(original, " ".join(gpu_vars[:3])),
+            "traducao_remota": False,
+            "traducao_en": None,
+            "traduzida_zh": gpu_vars[0] if gpu_vars[0].lower() != original.lower() else None,
         }
     dict_cands, termos = candidatos(original)
     dict_primaria = dict_cands[0] if dict_cands else original

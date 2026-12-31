@@ -72,6 +72,7 @@ ITEM_DETAIL_TTL = 1800
 CACHE_LOCK = threading.Lock()
 PAGE_CACHE = {}
 PAGE_TTL = 300
+PAGE_STALE_MAX = 7 * 24 * 3600  # guarda ate 7 dias p/ fallback quando o Hubbuy oscila
 PAGE_CACHE_FILE = os.environ.get(
     "GOOFISH_SEARCH_CACHE", os.path.join(os.path.expanduser("~"), ".cache", "goofish-br", "search_cache.json")
 )
@@ -81,7 +82,10 @@ HIT_POOL = cf.ThreadPoolExecutor(max_workers=4)
 def _page_cache_salvar():
     try:
         with CACHE_LOCK:
-            itens = sorted(PAGE_CACHE.items(), key=lambda kv: -kv[1][0])[:120]
+            itens = sorted(
+                ((k, v) for k, v in PAGE_CACHE.items() if isinstance(v[1], list) and v[1]),
+                key=lambda kv: -kv[1][0],
+            )[:300]
         data = {f"{k[0]}|{k[1]}": [ts, raw] for k, (ts, raw) in itens}
         os.makedirs(os.path.dirname(PAGE_CACHE_FILE), exist_ok=True)
         tmp = PAGE_CACHE_FILE + ".tmp"
@@ -101,7 +105,7 @@ def _page_cache_carregar():
             try:
                 termo, page = k.rsplit("|", 1)
                 ts, raw = v
-                if isinstance(raw, list) and raw and agora - float(ts) < 6 * 3600:
+                if isinstance(raw, list) and raw and agora - float(ts) < PAGE_STALE_MAX:
                     PAGE_CACHE[(termo, int(page))] = (float(ts), raw)
             except Exception:  # noqa: BLE001
                 continue
@@ -208,7 +212,7 @@ def _img_buscar(u, w):
         pass
     return body, ctype
 
-SORTS_LOCAIS = ("relevance", "price", "-price", "deal")
+SORTS_LOCAIS = ("relevance", "price", "-price", "deal", "best")
 # ordenacoes e filtros que so o Goofish oficial aplica (parametros do site)
 SORTS_DIRETOS = ("reduce", "modify", "credit")
 QUICK_FILTERS = (
@@ -368,10 +372,61 @@ def _hubbuy_raw(termo, page=1, zero_retries=2, timeout=20):
     if erro and not respondeu:
         raise erro
     if respondeu and not erro:
-        # cache negativo bem curto (15s): o Hubbuy oscila e devolve vazio transitorio
+        # cache negativo bem curto (15s), MAS nunca apaga resultados bons ja salvos no cache
         with CACHE_LOCK:
-            PAGE_CACHE[chave] = (time.time() - (PAGE_TTL - 15), [])
+            atual = PAGE_CACHE.get(chave)
+            if not (atual and atual[1]):
+                PAGE_CACHE[chave] = (time.time() - (PAGE_TTL - 15), [])
     return []
+
+
+def _buscar_cache_antigo(termos, page=1):
+    """Procura resultados salvos anteriormente (ate 7 dias) p/ nao deixar a busca vazia."""
+    agora = time.time()
+    vistos = set()
+    achados, menor_idade, termo_usado = [], None, None
+    with CACHE_LOCK:
+        for termo in termos:
+            chave = ((termo or "").lower(), page)
+            if not chave[0] or chave in vistos:
+                continue
+            vistos.add(chave)
+            hit = PAGE_CACHE.get(chave)
+            if hit and hit[1]:
+                idade = max(0, int(agora - float(hit[0])))
+                if idade <= PAGE_STALE_MAX:
+                    if not termo_usado:
+                        termo_usado = termo
+                        menor_idade = idade
+                    achados.extend(hit[1])
+    if not achados and page == 1:
+        # tambem reaproveita itens ja salvos em cache de outras buscas se baterem todos os tokens
+        with CACHE_LOCK:
+            snapshot = list(PAGE_CACHE.items())
+        for termo in termos:
+            toks = [t for t in re.findall(r"[\u4e00-\u9fff]+|[a-z0-9]+", (termo or "").lower()) if len(t) >= 2]
+            if not toks:
+                continue
+            dedup = set()
+            for (_ct, _cp), (ts, raw) in sorted(snapshot, key=lambda kv: -kv[1][0]):
+                if not raw or agora - float(ts) > PAGE_STALE_MAX:
+                    continue
+                for it in raw:
+                    oid = str(it.get("offerId") or "")
+                    if not oid or oid in dedup:
+                        continue
+                    title_l = str(it.get("title") or "").lower()
+                    if all(tok in title_l for tok in toks):
+                        dedup.add(oid)
+                        achados.append(it)
+                        if menor_idade is None:
+                            menor_idade = max(0, int(agora - float(ts)))
+                            termo_usado = termo
+                if len(achados) >= 30:
+                    break
+            if achados:
+                break
+    return achados, termo_usado, menor_idade
 
 
 def _refresh_page_bg(termo, page):
@@ -461,7 +516,7 @@ def _ler_params(params):
         usar_original=flag("usar_original"),
         idioma=texto("idioma", "auto").lower() if texto("idioma", "auto").lower() in ("auto", "pt", "en", "zh") else "auto",
         global_=flag("global"),
-        cond=cond if cond in ("novo", "99", "95", "usado") else "",
+        cond=cond if cond in ("novo", "lacrado", "99", "95", "usado") else "",
         ocultar_iscas=flag("ocultar_iscas"),
         sem_alertas=flag("sem_alertas"),
         so_daigou=flag("so_daigou"),
@@ -672,10 +727,10 @@ def _buscar_hubbuy(p, consultas, extras, taxa):
     pages_needed = max(1, min(4, (p.limit + 9) // 10))
     start_page = (p.page - 1) * pages_needed + 1
 
-    achado, erro_msg = _corrida_hubbuy(cands, start_page, deadline=12, timeout=13, hedge=4.0)
+    achado, erro_msg = _corrida_hubbuy(cands, start_page, deadline=15, timeout=14, hedge=4.5)
     if not achado and erro_msg:
         # so tenta segunda chance se a primeira falhou de verdade (erro/timeout)
-        achado, erro_msg = _corrida_hubbuy(cands[:2], start_page, deadline=8, timeout=10, hedge=3.0)
+        achado, erro_msg = _corrida_hubbuy(cands[:2], start_page, deadline=9, timeout=11, hedge=3.5)
 
     raw = []
     ultimo_tamanho = 0
@@ -748,6 +803,18 @@ def filtrar(itens, p, direto):
                 return pv
         return float(x.get("preco_cny") or 0)
 
+    medianas = compra.calcular_medianas(saida, preco_fn=preco_ord)
+    for it in saida:
+        sub = it.get("sub_condicao") or ""
+        nota = it.get("nota_condicao")
+        if sub in ("lacrado", "novo") or (nota is not None and nota >= 100):
+            med_ref = medianas["novos"] or medianas["geral"]
+        elif sub == "usado" or (nota is not None and nota < 100):
+            med_ref = medianas["usados"] or medianas["geral"]
+        else:
+            med_ref = medianas["geral"]
+        it["compra"] = compra.avaliar_compra(it, med_ref, preco_override=preco_ord(it))
+
     if p.sort == "price":
         saida.sort(key=lambda x: (preco_ord(x), x["id"]))
     elif p.sort == "-price":
@@ -756,7 +823,9 @@ def filtrar(itens, p, direto):
         vals = sorted(preco_ord(x) for x in saida if preco_ord(x) > 0)
         med = vals[len(vals) // 2] if vals else 0
         saida.sort(key=lambda x: ((preco_ord(x) / med) if (med and preco_ord(x) > 0) else 9e9, x["id"]))
-    return saida, ocultados
+    elif p.sort == "best":
+        saida.sort(key=lambda x: (-(x.get("compra") or {}).get("score", 0), preco_ord(x), x["id"]))
+    return saida, ocultados, medianas
 
 
 def do_search(params):
@@ -787,6 +856,13 @@ def do_search(params):
         traducao_en = exp["traducao_en"]
     primaria = cands[0] if cands else p.q
     extras = []
+    if p.cond == "lacrado":
+        for suf in ("全新未拆", "未拆封"):
+            v = f"{primaria} {suf}".strip()
+            if suf not in primaria and v.lower() not in {primaria.lower(), p.q.lower()}:
+                extras.append(v)
+    elif p.cond == "novo" and "全新" not in primaria:
+        extras.append(f"{primaria} 全新".strip())
     for v in cands[1:] + bg.gerar_variantes(p.q, 4) + bg.gerar_variantes(primaria, 3):
         if v and v.lower() not in {primaria.lower(), p.q.lower()} and v not in extras:
             extras.append(v)
@@ -826,17 +902,30 @@ def do_search(params):
             goofish_erro = str(e)
 
     # 2) Fallback: Hubbuy (funciona sem login a partir do Brasil)
+    em_cache_antigo = False
+    cache_idade_s = None
     if fonte != "goofish":
         r = _buscar_hubbuy(p, consultas, extras, taxa)
         itens, tamanho = r["itens"], r["tamanho"]
         consulta_usada, usou_variacoes = r["consulta"], r["variacoes"]
         consultas_buscadas = r.get("consultas_buscadas") or ([consulta_usada] if consulta_usada else [])
+        # Se o Hubbuy oscilar/devolver vazio ou timeout, reaproveita resultados salvos (ate 7 dias)
+        if not itens:
+            termos_resgate = [primaria] + extras + ([p.q] if p.q else [])
+            stale_raw, stale_termo, stale_idade = _buscar_cache_antigo(termos_resgate, page=p.page)
+            if stale_raw:
+                itens = build_items(stale_raw, taxa, None, None)
+                tamanho = len(stale_raw)
+                consulta_usada = stale_termo or primaria
+                em_cache_antigo = True
+                cache_idade_s = stale_idade
+                consultas_buscadas = [consulta_usada]
         if not itens and r["erro"]:
             return {"error": f"O Hubbuy não respondeu: {r['erro']}"}, 502
 
     direto = fonte == "goofish"
     compra.marcar_precos_fora_do_padrao(itens)
-    itens, ocultados = filtrar(itens, p, direto)
+    itens, ocultados, medianas = filtrar(itens, p, direto)
     total_bruto = len(itens)
 
     ignorados = []
@@ -851,6 +940,7 @@ def do_search(params):
     itens = itens[: p.limit]
     total_oficial = total_em_cache
 
+    consultas_sugeridas = _candidatos_busca(p.q, primaria, extras, limite=5)
     return {
         "query": p.q,
         "itens": itens,
@@ -862,6 +952,9 @@ def do_search(params):
         "goofish_erro": goofish_erro,
         "consulta_usada": consulta_usada,
         "consultas_buscadas": consultas_buscadas,
+        "consultas_sugeridas": consultas_sugeridas,
+        "em_cache_antigo": em_cache_antigo,
+        "cache_idade_s": cache_idade_s,
         "consulta_traduzida": primaria if primaria.lower() != p.q.lower() else None,
         "traducao_remota": traducao_remota,
         "traducao_en": traducao_en,
@@ -869,6 +962,7 @@ def do_search(params):
         "usou_similares": usou_variacoes,
         "termos": termos,
         "has_more": has_more,
+        "medianas": medianas,
         "ocultados": ocultados,
         "filtros_ignorados": ignorados,
         "filtro_global": p.global_,
@@ -1541,20 +1635,127 @@ def check_watchlist(itens=None, notify=True):
     return {"itens": novos_itens, "resultados": resultados, "alertas": alertas_novos}
 
 
+def _check_buscas_alvo(buscas=None, webhook=""):
+    """Verifica buscas-alvo salvas (teto de preco + condicao + vendedor confiavel)."""
+    w = _watch_load()
+    if buscas is None:
+        buscas = w.get("buscas") or []
+    webhook = webhook or w.get("webhook") or os.environ.get("GOOFISH_WEBHOOK_URL") or ""
+    alertas_novos = []
+    novas_buscas = []
+    for b in buscas[:10]:
+        if not isinstance(b, dict) or not b.get("q"):
+            continue
+        b = dict(b)
+        q = str(b["q"]).strip()
+        cond = str(b.get("cond") or "")
+        max_cny = float(b.get("max_cny") or 0)
+        min_score = int(b.get("min_score") or 0)
+        params = {"q": [q], "ampliar": ["1"], "ocultar_iscas": ["1"], "limit": ["24"]}
+        if cond:
+            params["condicao"] = [cond]
+        if max_cny > 0:
+            params["max"] = [str(max_cny)]
+        try:
+            res, st = do_search(params)
+        except Exception:  # noqa: BLE001
+            b["ultimo_check"] = int(time.time())
+            novas_buscas.append(b)
+            continue
+        if st != 200:
+            b["ultimo_check"] = int(time.time())
+            novas_buscas.append(b)
+            continue
+        candidatos = res.get("itens") or []
+        vistos = set(b.get("vistos") or [])
+        if min_score > 0 and candidatos:
+            top_ids = [x["id"] for x in candidatos[:8]]
+            sres, sst = do_sellers({"ids": top_ids})
+            vmap = (sres or {}).get("vendedores") or {} if sst == 200 else {}
+            for it in candidatos:
+                if it["id"] in vmap:
+                    it["vendedor_info"] = vmap[it["id"]].get("vendedor_info") or {}
+        achados = []
+        for it in candidatos:
+            oid = str(it.get("id") or "")
+            if not oid or oid in vistos:
+                continue
+            preco = float(it.get("preco_cny") or 0)
+            if max_cny > 0 and preco > max_cny:
+                continue
+            vscore = ((it.get("vendedor_info") or {}).get("confiabilidade") or {}).get("score")
+            if min_score > 0 and (vscore is None or vscore < min_score):
+                continue
+            vistos.add(oid)
+            achados.append(it)
+            if len(achados) >= 3:
+                break
+        b["vistos"] = list(vistos)[-80:]
+        b["ultimo_check"] = int(time.time())
+        b["achados"] = len(achados)
+        novas_buscas.append(b)
+        for it in achados:
+            texto = (
+                f"🎯 Oferta para '{q}': ¥{it.get('preco_cny', 0):.0f} "
+                f"({it.get('condicao') or 'novo?'}) — {(it.get('titulo') or '')[:60]} "
+                f"https://www.goofish.com/item?id={it.get('id')}"
+            )
+            alertas_novos.append({"id": str(it.get("id")), "tipo": "busca", "texto": texto, "ts": int(time.time())})
+    w["buscas"] = novas_buscas
+    _watch_save(w)
+    if alertas_novos:
+        antigos = _alerts_load()
+        _alerts_save((alertas_novos + antigos)[:50])
+        if webhook:
+            for a in alertas_novos:
+                _enviar_webhook(webhook, a["texto"])
+    return {"buscas": novas_buscas, "alertas": alertas_novos}
+
+
 def do_watchlist(params=None, payload=None):
     if payload is not None:
         acao = str(payload.get("acao") or "")
+        if acao == "save-search":
+            q = str(payload.get("q") or "").strip()[:120]
+            if not q:
+                return {"error": "Informe o termo da busca."}, 400
+            atual = _watch_load()
+            buscas = list(atual.get("buscas") or [])
+            try:
+                max_cny = float(str(payload.get("max_cny") or 0).replace(",", "."))
+            except ValueError:
+                max_cny = 0.0
+            try:
+                min_score = max(0, min(100, int(payload.get("min_score") or 0)))
+            except (TypeError, ValueError):
+                min_score = 0
+            cond = str(payload.get("cond") or "")
+            if cond not in ("", "novo", "lacrado", "99", "95", "usado"):
+                cond = ""
+            bid = hashlib.sha1(f"{q.lower()}|{cond}|{max_cny}|{min_score}".encode("utf-8")).hexdigest()[:12]
+            buscas = [x for x in buscas if isinstance(x, dict) and x.get("id") != bid]
+            buscas.insert(0, {
+                "id": bid, "q": q, "cond": cond, "max_cny": max_cny, "min_score": min_score,
+                "vistos": [], "ultimo_check": 0, "achados": 0,
+            })
+            atual["buscas"] = buscas[:10]
+            _watch_save(atual)
+            return {"ok": True, "buscas": atual["buscas"]}, 200
+        if acao == "remove-search":
+            bid = str(payload.get("id") or "").strip()
+            atual = _watch_load()
+            atual["buscas"] = [x for x in (atual.get("buscas") or []) if isinstance(x, dict) and x.get("id") != bid]
+            _watch_save(atual)
+            return {"ok": True, "buscas": atual["buscas"]}, 200
+        if acao == "check-searches":
+            return _check_buscas_alvo(), 200
         if acao in ("check", "verificar"):
             if isinstance(payload.get("itens"), list):
                 atual = _watch_load()
-                _watch_save(
-                    {
-                        "itens": payload["itens"][:50],
-                        "webhook": str(payload.get("webhook") or atual.get("webhook") or ""),
-                        "intervalo": atual.get("intervalo") or WATCH_INTERVAL,
-                        "ultimo_check": atual.get("ultimo_check", 0),
-                    }
-                )
+                atual["itens"] = payload["itens"][:50]
+                if payload.get("webhook"):
+                    atual["webhook"] = str(payload.get("webhook"))
+                _watch_save(atual)
             return check_watchlist(), 200
         if acao in ("ler", "clear-alerts"):
             _alerts_save([])
@@ -1587,10 +1788,11 @@ def do_watchlist(params=None, payload=None):
             }
         )
         _watch_save(atual)
-        return {"ok": True, "itens": limpos, "alertas": _alerts_load(), "intervalo": atual["intervalo"]}, 200
+        return {"ok": True, "itens": limpos, "buscas": atual.get("buscas") or [], "alertas": _alerts_load(), "intervalo": atual["intervalo"]}, 200
     w = _watch_load()
     return {
         "itens": w.get("itens") or [],
+        "buscas": w.get("buscas") or [],
         "alertas": _alerts_load(),
         "webhook": bool(w.get("webhook") or os.environ.get("GOOFISH_WEBHOOK_URL")),
         "intervalo": w.get("intervalo") or WATCH_INTERVAL,

@@ -262,8 +262,58 @@ def extrair_versoes(texto, preco_base=None, titulo=None):
         return []
     return itens[:6]
 
+def sub_condicao(titulo, nota=None):
+    """Distingue lacrado de fabrica, aberto sem uso, troca de garantia, novo e usado."""
+    t = titulo or ""
+    if nota is None:
+        nota = nota_condicao(t)
+    # evita falso positivo de "lacrado" quando o proprio titulo cita官换/官翻/拆封未用/仅拆
+    if re.search(r"官换|售后换新|换新机", t):
+        return "troca_garantia"
+    if re.search(r"拆封未用|仅拆封|仅开封|仅拆|几乎全新|准新", t):
+        return "aberto_sem_uso"
+    if re.search(r"全新未拆|未拆封|未开封|未激活|原封|塑封未拆", t):
+        if not re.search(r"官翻|翻新", t):
+            return "lacrado"
+    if nota is not None and nota >= 100:
+        return "novo"
+    if (nota is not None and nota < 100) or re.search(r"二手|拆机|自用|闲置|成色|微瑕|使用痕迹|轻微划痕", t):
+        return "usado"
+    return ""
+
+
+def extrair_specs_hardware(titulo):
+    """Selos tecnicos curtos para anuncios de memoria RAM (kit, formato, ECC)."""
+    t = titulo or ""
+    if not re.search(r"ddr[345]|so-?dimm|u-?dimm|r-?dimm|lrdimm|内存条|pc[45]-\d{4,5}", t, re.I):
+        return []
+    specs = []
+    # kit (ex.: 16*2, 16G*2, 2x16G, 2*16, 单条32G)
+    m_kit1 = re.search(r"(?<!\d)(8|16|32|64)\s*[gG]?[bB]?\s*[\*xX×]\s*2(?!\d)", t)
+    m_kit2 = re.search(r"(?<!\d)2\s*[\*xX×]\s*(8|16|32|64)\s*[gG]?[bB]?(?!\d)", t)
+    m_single = re.search(r"单条\s*(8|16|32|64)\s*[gG]|[（(]?(8|16|32|64)\s*[gG][bB]?\s*单条", t, re.I)
+    if m_kit1:
+        specs.append(f"2×{m_kit1.group(1)} GB")
+    elif m_kit2:
+        specs.append(f"2×{m_kit2.group(1)} GB")
+    elif m_single:
+        cap = m_single.group(1) or m_single.group(2)
+        specs.append(f"1×{cap} GB")
+    # formato
+    is_note = bool(re.search(r"笔记本|so-?dimm|sodimm", t, re.I))
+    is_desk = bool(re.search(r"台式机|台式|u-?dimm|udimm", t, re.I))
+    if is_note and not is_desk:
+        specs.append("Notebook (SO-DIMM)")
+    elif is_desk and not is_note:
+        specs.append("Desktop (UDIMM)")
+    # ECC / servidor (ignora negacoes como 无ECC / 非ECC)
+    if _afirmado(t, r"(?i:\becc\b)|r-?dimm|lrdimm|服务器内存|工作站内存|纯ecc|reg\s*ecc"):
+        specs.append("ECC / Servidor")
+    return specs[:4]
+
+
 def analisar(titulo, preco_cny=None, loja=""):
-    """Devolve condicao, alertas, destaques, frete_gratis e daigou a partir do titulo."""
+    """Devolve condicao, alertas, destaques, frete_gratis, daigou, sub_condicao e specs."""
     t = titulo or ""
     cabeca = t[:24]
     alertas = []
@@ -282,14 +332,24 @@ def analisar(titulo, preco_cny=None, loja=""):
         alertas.append({"id": "isca", "texto": "Preço simbólico", "nivel": "nao_venda"})
 
     nota = nota_condicao(t)
+    sub = sub_condicao(t, nota)
     destaques = [nome for nome, padrao in _DESTAQUES if _afirmado(t, padrao)]
+    # evita rotular "Lacrado" quando e aberto sem uso, troca de garantia ou recondicionado
+    if sub in ("aberto_sem_uso", "troca_garantia") and "Lacrado" in destaques:
+        destaques.remove("Lacrado")
+    if sub == "aberto_sem_uso" and "Aberto sem uso" not in destaques:
+        destaques.insert(0, "Aberto sem uso")
+    if sub == "troca_garantia" and "Troca de garantia" not in destaques:
+        destaques.insert(0, "Troca de garantia")
     # nao tranquiliza o comprador quando o proprio anuncio cita conserto
     if any(a["id"] in ("reparo", "tela") for a in alertas) and "Sem reparos" in destaques:
         destaques.remove("Sem reparos")
     dg = daigou_info(t, loja)
     return {
         "nota_condicao": nota,
+        "sub_condicao": sub,
         "condicao": rotulo_condicao(nota),
+        "specs": extrair_specs_hardware(t),
         "alertas": alertas,
         "destaques": destaques,
         "frete_gratis": _afirmado(t, r"包邮"),
@@ -332,6 +392,9 @@ def combina_condicao(item, cond):
     if not cond:
         return True
     nota = item.get("nota_condicao")
+    sub = item.get("sub_condicao") or sub_condicao(f"{item.get('titulo') or ''} {item.get('descricao') or ''}", nota)
+    if cond == "lacrado":
+        return sub == "lacrado"
     if cond == "usado":
         texto = f"{item.get('titulo') or ''} {item.get('descricao') or ''}"
         if nota is not None and nota < 100:
@@ -342,6 +405,156 @@ def combina_condicao(item, cond):
     if nota is None:
         return False
     return nota >= {"novo": 100, "99": 97, "95": 92}.get(cond, 0)
+
+
+def _mediana_lista(vals):
+    v = sorted(x for x in vals if x > 1)
+    if len(v) < 2:
+        return 0.0
+    m = len(v) // 2
+    return float(v[m]) if len(v) % 2 else float((v[m - 1] + v[m]) / 2.0)
+
+
+def calcular_medianas(itens, preco_fn=None):
+    """Calcula medianas separadas para novos e usados, ignorando iscas/sinais."""
+    geral, novos, usados = [], [], []
+    for it in itens or []:
+        alertas = it.get("alertas") or []
+        if any(a.get("nivel") == "nao_venda" or a.get("id") in ("sinal", "isca") for a in alertas):
+            continue
+        p = float(preco_fn(it) if preco_fn else (it.get("preco_cny") or 0))
+        if p <= 1:
+            continue
+        geral.append(p)
+        sub = it.get("sub_condicao") or ""
+        nota = it.get("nota_condicao")
+        if sub in ("lacrado", "novo") or (nota is not None and nota >= 100):
+            novos.append(p)
+        elif sub == "usado" or (nota is not None and nota < 100):
+            usados.append(p)
+    return {
+        "geral": round(_mediana_lista(geral), 2),
+        "novos": round(_mediana_lista(novos), 2),
+        "usados": round(_mediana_lista(usados), 2),
+    }
+
+
+def avaliar_compra(item, mediana_ref=None, preco_override=None):
+    """
+    Score transparente (0-100) de custo-beneficio para compra, cruzando:
+    preco vs mediana (separada novos/usados), reputacao do vendedor, condicao/lacrado e alertas.
+    """
+    score = 50
+    motivos = []
+    delta_pct = None
+    alertas = item.get("alertas") or []
+    destaques = set(item.get("destaques") or [])
+    sub = item.get("sub_condicao") or ""
+    preco = float(preco_override if preco_override is not None else (item.get("preco_cny") or 0))
+
+    if any(a.get("nivel") == "nao_venda" for a in alertas):
+        return {
+            "score": 8,
+            "nivel": "cuidado",
+            "rotulo": "Evitar / isca",
+            "delta_pct": None,
+            "motivos": ["⚠ Não parece venda direta (isca/aluguel/procura)"],
+        }
+
+    # 1) Preco vs mediana da mesma faixa (novo vs novo, usado vs usado)
+    if mediana_ref and mediana_ref > 0 and preco > 1:
+        ratio = preco / mediana_ref
+        delta_pct = int(round((ratio - 1.0) * 100))
+        if ratio < 0.50:
+            score -= 25
+            motivos.append(f"⚠ Preço suspeito ({delta_pct}% vs mediana)")
+        elif ratio <= 0.75:
+            score += 18
+            motivos.append(f"Ótimo preço ({delta_pct}% vs mediana)")
+        elif ratio <= 0.90:
+            score += 12
+            motivos.append(f"Bom preço ({delta_pct}% vs mediana)")
+        elif ratio <= 1.05:
+            score += 4
+        elif ratio <= 1.20:
+            score -= 6
+        else:
+            score -= 15
+            motivos.append(f"Acima da mediana (+{delta_pct}%)")
+
+    # 2) Reputacao do vendedor (quando ja carregada)
+    vinfo = item.get("vendedor_info") or {}
+    vscore = (vinfo.get("confiabilidade") or {}).get("score")
+    if isinstance(vscore, (int, float)):
+        if vscore >= 90:
+            score += 18
+            motivos.append(f"Vendedor excelente ({int(vscore)}/100)")
+        elif vscore >= 80:
+            score += 13
+            motivos.append(f"Vendedor confiável ({int(vscore)}/100)")
+        elif vscore >= 60:
+            score += 6
+        elif vscore >= 40:
+            score -= 10
+            motivos.append(f"⚠ Vendedor requer atenção ({int(vscore)}/100)")
+        else:
+            score -= 22
+            motivos.append(f"⚠ Vendedor de risco ({int(vscore)}/100)")
+
+    # 3) Qualidade de item novo / selos
+    if sub == "lacrado" or "Lacrado" in destaques:
+        score += 12
+        motivos.append("Lacrado de fábrica")
+    elif sub == "novo":
+        score += 6
+        motivos.append("Anunciado como novo")
+    elif sub == "aberto_sem_uso":
+        score += 2
+        motivos.append("Aberto sem uso")
+    elif sub == "troca_garantia":
+        score -= 4
+        motivos.append("⚠ Troca de garantia (官换)")
+    if "Com nota" in destaques:
+        score += 5
+        motivos.append("Com nota fiscal")
+    if "Na garantia" in destaques:
+        score += 5
+        motivos.append("Na garantia")
+    if "Sem reparos" in destaques:
+        score += 3
+    if item.get("frete_gratis"):
+        score += 3
+
+    # 4) Alertas
+    ids_alerta = {a.get("id") for a in alertas}
+    if any(a.get("nivel") == "grave" for a in alertas):
+        score -= 35
+        motivos.append("⚠ Alerta grave no anúncio")
+    if "sinal" in ids_alerta:
+        score -= 28
+        motivos.append("⚠ Preço pode ser só sinal (定金)")
+    if "recondicionado" in ids_alerta:
+        score -= 18
+        motivos.append("⚠ Recondicionado / 官翻")
+    if "mostruario" in ids_alerta:
+        score -= 16
+        motivos.append("⚠ Aparelho de mostruário")
+    if "barato" in ids_alerta and (delta_pct is None or delta_pct > -50):
+        score -= 20
+        motivos.append("⚠ Muito abaixo da média")
+    if ids_alerta & {"reparo", "tela", "expandido"}:
+        score -= 12
+
+    score = max(0, min(100, int(round(score))))
+    if score >= 80:
+        nivel, rotulo = "otima", "Ótima compra"
+    elif score >= 65:
+        nivel, rotulo = "boa", "Boa opção"
+    elif score >= 45:
+        nivel, rotulo = "avaliar", "Avaliar"
+    else:
+        nivel, rotulo = "cuidado", "Cuidado"
+    return {"score": score, "nivel": nivel, "rotulo": rotulo, "delta_pct": delta_pct, "motivos": motivos[:6]}
 
 
 def avaliar_vendedor(info):

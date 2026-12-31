@@ -1,5 +1,5 @@
 /* Goofish BR — service worker (shell offline + cache de imagens) */
-const CACHE = "goofish-br-v3";
+const CACHE = "goofish-br-v5";
 const SHELL = ["/", "/index.html", "/styles.css", "/app.js", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {

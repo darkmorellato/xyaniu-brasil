@@ -86,6 +86,9 @@
   let pendingVariant = null;
   let trustedOnly = false;
   let sellerCheckSeq = 0;
+  let medianas = { geral: 0, novos: 0, usados: 0 };
+  let brPrice = 0;
+  const BR_PRICE_KEY = "goofish_br_ref_price_v1";
 
   const els = {
     q: $("#q"), suggest: $("#suggest"), hot: $("#hot-words"), home: $("#home"),
@@ -391,10 +394,12 @@
     return m ? `${m[1]}% novo` : c;
   };
 
-  function tagsHtml(it, limit = 4) {
+  function tagsHtml(it, limit = 5) {
     const tags = [];
     for (const a of it.alertas || []) tags.push(`<span class="tag tag-${esc(a.nivel)}">⚠ ${esc(a.texto)}</span>`);
-    if (it.condicao) tags.push(`<span class="tag tag-good">${esc(condLabel(it.condicao))}</span>`);
+    if (it.sub_condicao === "lacrado") tags.push(`<span class="tag tag-lacrado">🔒 Lacrado</span>`);
+    else if (it.condicao) tags.push(`<span class="tag tag-good">${esc(condLabel(it.condicao))}</span>`);
+    for (const sp of it.specs || []) tags.push(`<span class="tag tag-spec">${esc(sp)}</span>`);
     for (const v of it.versoes || []) {
       if (tags.length >= limit - 1) break;
       const mesmoBase = it.preco_cny && v.preco != null && Math.abs(Number(v.preco) - Number(it.preco_cny)) < 0.01;
@@ -402,7 +407,10 @@
       tags.push(`<span class="tag tag-ver">${esc(v.rotulo)}${v.preco != null ? ` ¥${cny(v.preco)}` : ""}</span>`);
     }
     if (it.daigou) tags.push(`<span class="tag tag-daigou">🛍 Daigou${it.daigou_origem ? " · " + esc(it.daigou_origem) : ""}</span>`);
-    for (const d of it.destaques || []) tags.push(`<span class="tag">${esc(d)}</span>`);
+    for (const d of it.destaques || []) {
+      if (d === "Lacrado" && it.sub_condicao === "lacrado") continue;
+      tags.push(`<span class="tag">${esc(d)}</span>`);
+    }
     return tags.slice(0, limit).join("");
   }
 
@@ -541,6 +549,7 @@
         }
       }
       if (opts.manual) toast(okCount ? `${okCount} vendedor(es) verificado(s)!` : "Não foi possível obter reputação agora (limite do Goofish).");
+      refreshBuyScores();
     } catch {
       if (opts.manual) toast("Erro ao verificar vendedores.");
     } finally {
@@ -549,6 +558,149 @@
         btn.textContent = "🛡 Checar vendedores";
       }
     }
+  }
+
+  function estLandedBrl(it, preco) {
+    if (!state.cnyBrl || !preco || preco <= 0) return null;
+    const d = calcDefaults();
+    return landedCost({ price: preco, china: it.frete_gratis ? 0 : d.china, taxa: d.taxa, intl: d.intl, icms: d.icms }, state.cnyBrl);
+  }
+
+  function calcMedianas(items) {
+    const med = (arr) => {
+      const s = arr.filter((v) => v > 1).sort((a, b) => a - b);
+      if (s.length < 2) return 0;
+      const m = Math.floor(s.length / 2);
+      return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+    };
+    const geral = [], novos = [], usados = [];
+    for (const it of items || []) {
+      const al = it.alertas || [];
+      if (al.some((a) => a.nivel === "nao_venda" || a.id === "sinal" || a.id === "isca")) continue;
+      const p = precoExibicao(it);
+      if (p <= 1) continue;
+      geral.push(p);
+      const sub = it.sub_condicao || "";
+      const nota = it.nota_condicao;
+      if (sub === "lacrado" || sub === "novo" || (nota != null && nota >= 100)) novos.push(p);
+      else if (sub === "usado" || (nota != null && nota < 100)) usados.push(p);
+    }
+    return { geral: med(geral), novos: med(novos), usados: med(usados) };
+  }
+
+  function scoreCompra(it) {
+    const preco = precoExibicao(it);
+    const al = it.alertas || [];
+    const ds = new Set(it.destaques || []);
+    const sub = it.sub_condicao || "";
+    const nota = it.nota_condicao;
+    if (al.some((a) => a.nivel === "nao_venda")) {
+      return { score: 8, nivel: "cuidado", rotulo: "Evitar / isca", delta_pct: null, motivos: ["⚠ Não parece venda direta"] };
+    }
+    let score = 50;
+    const motivos = [];
+    let delta = null;
+    const medRef = (sub === "lacrado" || sub === "novo" || (nota != null && nota >= 100))
+      ? (medianas.novos || medianas.geral)
+      : (sub === "usado" || (nota != null && nota < 100))
+        ? (medianas.usados || medianas.geral)
+        : medianas.geral;
+    if (medRef > 0 && preco > 1) {
+      const ratio = preco / medRef;
+      delta = Math.round((ratio - 1) * 100);
+      if (ratio < 0.5) { score -= 25; motivos.push(`⚠ Preço suspeito (${delta}% vs mediana)`); }
+      else if (ratio <= 0.75) { score += 18; motivos.push(`Ótimo preço (${delta}% vs mediana)`); }
+      else if (ratio <= 0.9) { score += 12; motivos.push(`Bom preço (${delta}% vs mediana)`); }
+      else if (ratio <= 1.05) score += 4;
+      else if (ratio <= 1.2) score -= 6;
+      else { score -= 15; motivos.push(`Acima da mediana (+${delta}%)`); }
+    }
+    const vscore = it.vendedor_info && it.vendedor_info.confiabilidade ? it.vendedor_info.confiabilidade.score : null;
+    if (vscore != null) {
+      if (vscore >= 90) { score += 18; motivos.push(`Vendedor excelente (${vscore}/100)`); }
+      else if (vscore >= 80) { score += 13; motivos.push(`Vendedor confiável (${vscore}/100)`); }
+      else if (vscore >= 60) score += 6;
+      else if (vscore >= 40) { score -= 10; motivos.push(`⚠ Vendedor requer atenção (${vscore}/100)`); }
+      else { score -= 22; motivos.push(`⚠ Vendedor de risco (${vscore}/100)`); }
+    }
+    if (sub === "lacrado" || ds.has("Lacrado")) { score += 12; motivos.push("Lacrado de fábrica"); }
+    else if (sub === "novo") { score += 6; motivos.push("Anunciado como novo"); }
+    else if (sub === "aberto_sem_uso") { score += 2; motivos.push("Aberto sem uso"); }
+    else if (sub === "troca_garantia") { score -= 4; motivos.push("⚠ Troca de garantia (官换)"); }
+    if (ds.has("Com nota")) { score += 5; motivos.push("Com nota fiscal"); }
+    if (ds.has("Na garantia")) { score += 5; motivos.push("Na garantia"); }
+    if (ds.has("Sem reparos")) score += 3;
+    if (it.frete_gratis) score += 3;
+    const ids = new Set(al.map((a) => a.id));
+    if (al.some((a) => a.nivel === "grave")) { score -= 35; motivos.push("⚠ Alerta grave no anúncio"); }
+    if (ids.has("sinal")) { score -= 28; motivos.push("⚠ Preço pode ser só sinal (定金)"); }
+    if (ids.has("recondicionado")) { score -= 18; motivos.push("⚠ Recondicionado / 官翻"); }
+    if (ids.has("mostruario")) { score -= 16; motivos.push("⚠ Mostruário"); }
+    if (ids.has("barato") && (delta == null || delta > -50)) { score -= 20; motivos.push("⚠ Muito abaixo da média"); }
+    if (ids.has("reparo") || ids.has("tela") || ids.has("expandido")) score -= 12;
+    score = Math.max(0, Math.min(100, Math.round(score)));
+    const [nivel, rotulo] = score >= 80 ? ["otima", "Ótima compra"] : score >= 65 ? ["boa", "Boa opção"] : score >= 45 ? ["avaliar", "Avaliar"] : ["cuidado", "Cuidado"];
+    return { score, nivel, rotulo, delta_pct: delta, motivos: motivos.slice(0, 6) };
+  }
+
+  function buyScorePillHtml(it) {
+    const c = it.compra || scoreCompra(it);
+    if (!c || c.score == null) return "";
+    const tip = [c.rotulo + ` (${c.score}/100)`, ...(c.motivos || [])].join(" · ");
+    return `<span class="buy-score-pill buy-${esc(c.nivel)}" title="${esc(tip)}">★ ${c.score}</span>`;
+  }
+
+  function landedLineHtml(it, preco) {
+    const r = estLandedBrl(it, preco);
+    if (!r) return "";
+    const tip = `Produto ${brl(r.produto)} + frete China ${brl(r.freteChina)} + frete intl ${brl(r.intl)} + taxa ${brl(r.agente)} + II ${brl(r.ii)} + ICMS ${brl(r.icms)}`;
+    let cmp = "";
+    if (brPrice > 0) {
+      const diff = brPrice - r.total;
+      const pct = Math.round((diff / brPrice) * 100);
+      cmp = diff >= 0
+        ? `<span class="save-pos" title="Economia estimada frente ao preço no Brasil (${brl(brPrice)})">-${brl(diff)} (-${pct}%)</span>`
+        : `<span class="save-neg" title="Acima do preço de referência no Brasil (${brl(brPrice)})">+${brl(-diff)}</span>`;
+    }
+    return `<div class="card-landed" title="${esc(tip)}"><span>≈ <b>${brl(r.total)}</b> no BR</span>${cmp}</div>`;
+  }
+
+  function buyScoreBoxHtml(it) {
+    const c = it.compra || scoreCompra(it);
+    if (!c || c.score == null) return "";
+    const r = estLandedBrl(it, it.preco_cny);
+    const econ = r && brPrice > 0
+      ? ` · ${brPrice >= r.total ? `economia estimada de <b>${brl(brPrice - r.total)}</b>` : `<b>${brl(r.total - brPrice)}</b> acima do preço BR`}`
+      : "";
+    return `<div class="buy-score-box">
+      <div class="seller-trust-head">
+        <b>★ Avaliação de compra</b>
+        <span class="buy-score-pill buy-${esc(c.nivel)}">${esc(c.rotulo)} · ${c.score}/100</span>
+      </div>
+      ${r ? `<p class="hint" style="margin:0">Custo final estimado no BR: <b>${brl(r.total)}</b>${econ}</p>` : ""}
+      ${c.motivos && c.motivos.length ? `<ul>${c.motivos.map((m) => `<li>${esc(m)}</li>`).join("")}</ul>` : ""}
+    </div>`;
+  }
+
+  function refreshBuyScores() {
+    medianas = calcMedianas(state.items);
+    for (const it of state.items) it.compra = scoreCompra(it);
+    if (state.filters.sort === "best" && state.view === "search" && state.items.length) {
+      state.items.sort((a, b) => (b.compra.score - a.compra.score) || (precoExibicao(a) - precoExibicao(b)));
+      els.grid.innerHTML = state.items.map(cardHtml).join("");
+      syncCompareButtons();
+      translateCards();
+      applyTrustedFilter();
+      return;
+    }
+    $$("#grid .card").forEach((card) => {
+      const it = pool.get(String(card.dataset.id));
+      if (!it) return;
+      const slot = $(".buy-score-slot", card);
+      if (slot) slot.innerHTML = buyScorePillHtml(it);
+      const lslot = $(".landed-slot", card);
+      if (lslot) lslot.innerHTML = landedLineHtml(it, precoExibicao(it));
+    });
   }
 
   function cardHtml(it) {
@@ -581,7 +733,9 @@
             <span class="brl">${temPreco && state.cnyBrl ? "≈ " + toBrl(preco) : ""}</span>
             ${cap && precoDaCapacidade(it, cap) != null ? `<span class="cap-badge">${esc(cap)}</span>` : ""}
             ${dealPct ? `<span class="deal-badge">▼ ${dealPct}%</span>` : ""}
+            <span class="buy-score-slot">${temPreco ? buyScorePillHtml(it) : ""}</span>
           </div>
+          <div class="landed-slot">${temPreco ? landedLineHtml(it, preco) : ""}</div>
           <div class="seller">${avatar}<span class="name">${esc(seller)}${it.cidade ? " · " + esc(it.cidade) : ""}</span></div>
           <div class="seller-meta-row">${sellerTrustPillHtml(it)}</div>
         </div>
@@ -764,6 +918,14 @@
       expandToggle.classList.toggle("active", f.similares);
       expandToggle.setAttribute("aria-pressed", String(f.similares));
     }
+    const safeNewBtn = $("#safe-new-btn");
+    if (safeNewBtn) {
+      const ativo = (f.cond === "novo" || f.cond === "lacrado") && f.ocultar_iscas && f.sem_alertas && f.similares && f.sort === "best" && trustedOnly;
+      safeNewBtn.classList.toggle("active", ativo);
+      safeNewBtn.setAttribute("aria-pressed", String(ativo));
+    }
+    const brInput = $("#br-price");
+    if (brInput && document.activeElement !== brInput) brInput.value = brPrice ? String(brPrice) : "";
     $$("[data-sort]").forEach((b) => b.classList.toggle("active", b.dataset.sort === f.sort));
     $$("[data-cond]").forEach((b) => b.classList.toggle("active", b.dataset.cond === f.cond));
     $$("[data-published]").forEach((b) => b.classList.toggle("active", Number(b.dataset.published) === f.published));
@@ -772,9 +934,9 @@
     const chosen = $(`[data-dropdown="general"] [data-sort="${CSS.escape(f.sort)}"]`);
     const labels = {
       general: [!!chosen, chosen ? chosen.textContent : "Relevância"],
-      price: [f.sort === "price" || f.sort === "-price" || f.sort === "deal", f.sort === "price" ? "Menor preço" : f.sort === "-price" ? "Maior preço" : f.sort === "deal" ? "⚡ Oportunidades" : "Preço"],
+      price: [f.sort === "price" || f.sort === "-price" || f.sort === "deal" || f.sort === "best", f.sort === "price" ? "Menor preço" : f.sort === "-price" ? "Maior preço" : f.sort === "best" ? "★ Custo-benefício" : f.sort === "deal" ? "⚡ Oportunidades" : "Preço"],
       published: [!!f.published, f.published ? `Até ${f.published} dias` : "Publicação"],
-      cond: [!!f.cond, f.cond === "novo" ? "Novo" : f.cond === "usado" ? "Usado / retirada" : f.cond ? `${f.cond}新+` : "Estado"],
+      cond: [!!f.cond, f.cond === "lacrado" ? "🔒 Lacrado" : f.cond === "novo" ? "Novo" : f.cond === "usado" ? "Usado / retirada" : f.cond ? `${f.cond}新+` : "Estado"],
       cap: [!!f.capacidade, f.capacidade || "Capacidade"],
     };
     for (const [name, [active, label]] of Object.entries(labels)) {
@@ -851,11 +1013,18 @@
     state.items = remember((data.itens || []).slice());
     state.hasMore = !!data.has_more;
     const f = state.filters;
-    const precos = state.items.map(precoExibicao).filter((v) => v > 0).sort((a, b) => a - b);
-    medianPrice = precos.length >= 2 ? precos[Math.floor(precos.length / 2)] : 0;
+    medianas = calcMedianas(state.items);
+    const medRefObj = data.medianas || {};
+    if (!medianas.novos && medRefObj.novos) medianas.novos = Number(medRefObj.novos);
+    if (!medianas.usados && medRefObj.usados) medianas.usados = Number(medRefObj.usados);
+    if (!medianas.geral && medRefObj.geral) medianas.geral = Number(medRefObj.geral);
+    medianPrice = medianas.geral;
+    for (const it of state.items) it.compra = scoreCompra(it);
     if (f.sort === "price" || f.sort === "-price") {
       const dir = f.sort === "price" ? 1 : -1;
       state.items.sort((a, b) => dir * (precoExibicao(a) - precoExibicao(b)));
+    } else if (f.sort === "best") {
+      state.items.sort((a, b) => ((b.compra || {}).score || 0) - ((a.compra || {}).score || 0) || precoExibicao(a) - precoExibicao(b));
     } else if (f.sort === "deal" && medianPrice) {
       state.items.sort((a, b) => {
         const pa = precoExibicao(a) || 9e9;
@@ -983,16 +1152,34 @@
     if (data.filtro_global) notes.push("Somente versões internacionais / Hong Kong, conforme o texto do anúncio. Confirme o modelo antes de pagar.");
     if (hidden.iscas) notes.push(`${hidden.iscas} isca(s) ou aluguel(is) ocultado(s).`);
     if (hidden.capacidade) notes.push(`${hidden.capacidade} anúncio(s) sem a versão ${state.filters.capacidade}`);
-    if (medianPrice && state.items.length >= 3) notes.push(`Mediana dos preços exibidos: ¥ ${cny(medianPrice)}`);
+    const medBits = [];
+    if (medianas.novos) medBits.push(`novos: ¥ ${cny(medianas.novos)}`);
+    if (medianas.usados) medBits.push(`usados: ¥ ${cny(medianas.usados)}`);
+    if (medBits.length) notes.push(`Mediana (${medBits.join(" · ")}).`);
+    else if (medianPrice && state.items.length >= 3) notes.push(`Mediana dos preços exibidos: ¥ ${cny(medianPrice)}.`);
     if (data.filtros_ignorados && data.filtros_ignorados.length) notes.push("Alguns filtros só funcionam com login e foram ignorados.");
+    if (data.em_cache_antigo) {
+      const seg = Number(data.cache_idade_s || 0);
+      const quando = seg >= 3600 ? `há ${Math.round(seg / 3600)} h` : seg >= 60 ? `há ${Math.round(seg / 60)} min` : "recentemente";
+      notes.push(`⚠ O Hubbuy oscilou agora — exibindo últimos resultados salvos em cache (${quando}).`);
+      actions.push(`<button type="button" data-retry>Tentar atualizar</button>`);
+    }
     if (data.goofish_erro) notes.push("O Goofish direto falhou (sessão expirada ou verificação). Usando o Hubbuy.");
+    const sugTermos = Array.isArray(data.consultas_sugeridas) && data.consultas_sugeridas.length
+      ? data.consultas_sugeridas
+      : [data.consulta_traduzida || data.consulta_usada || state.query];
+    const gfSearchUrl = (termo) => `https://www.goofish.com/search?q=${encodeURIComponent(termo)}`;
+    actions.push(`<a href="${esc(gfSearchUrl(sugTermos[0]))}" target="_blank" rel="noopener">Abrir no Goofish ↗</a>`);
 
     if (!state.items.length) {
       const total = Object.values(hidden).reduce((a, b) => a + b, 0);
       const hitNum = Number(data.goofish_total || 0);
       const hubbuyAviso = !total && hitNum > 0 && data.fonte === "hubbuy"
-        ? `<p>O Xianyu mostra <b>${hitNum.toLocaleString("pt-BR")}</b> anúncios, mas o Hubbuy devolveu vazio agora (costuma ser oscilação/limite temporário — tente de novo em alguns segundos ou configure o login direto no Xianyu).</p>`
-        : "";
+        ? `<p>O Xianyu mostra <b>${hitNum.toLocaleString("pt-BR")}</b> anúncios para <b>${esc(sugTermos[0])}</b>, mas o Hubbuy devolveu vazio agora (oscilação/limite temporário).</p>`
+        : `<p>O Hubbuy não trouxe resultados agora. Você pode abrir a busca direto no Goofish com os termos otimizados e colar o link de qualquer anúncio aqui para ver reputação do vendedor, alertas, imposto em R$ e link do CSSBuy.</p>`;
+      const gfBtns = sugTermos.slice(0, 4).map((tm, idx) =>
+        `<a class="btn ${idx === 0 ? "btn-yellow" : "btn-soft"} btn-sm" href="${esc(gfSearchUrl(tm))}" target="_blank" rel="noopener">${idx === 0 ? "Abrir" : ""} “${esc(tm)}” no Goofish ↗</a>`
+      ).join("");
       setStatus(
         `<p><b>Nenhum anúncio nesta página para “${esc(state.query)}”.</b></p>` +
           hubbuyAviso +
@@ -1000,7 +1187,7 @@
             ? `<p><button type="button" data-page="1">Voltar para a página 1</button></p>`
             : total
               ? `<p>${total} anúncio(s) ficaram fora pelos filtros. <button type="button" data-clear>Limpar filtros</button></p>`
-              : `<p>Tente menos palavras${!state.filters.similares ? `, <button type="button" data-expand-search>Ampliar busca (PT/EN/中文)</button>` : ""}${data.consulta_traduzida ? ` ou <button type="button" data-search-original>Buscar termo original</button>` : ""}.</p>`),
+              : `<div class="goofish-links">${gfBtns}<button type="button" class="btn btn-dark btn-sm" data-open="paste">Colar link p/ analisar</button><button type="button" class="btn btn-soft btn-sm" data-retry>Tentar de novo</button></div>`),
         "empty"
       );
     } else {
@@ -1408,6 +1595,8 @@
   function renderSellerInfo(it) {
     const trustBox = $("#seller-trust-slot");
     if (trustBox) trustBox.innerHTML = sellerTrustBoxHtml(it);
+    const buyBox = $("#buy-score-slot");
+    if (buyBox) buyBox.innerHTML = buyScoreBoxHtml(it);
     const box = $("#seller-section");
     if (!box) return;
     const itens = Array.isArray(it.vendedor_itens) ? it.vendedor_itens : [];
@@ -1601,6 +1790,7 @@ ${url}`, "Link do anúncio copiado!");
           </div>
           <div class="seller"><span class="avatar">${esc((it.loja || "?").slice(0, 1).toUpperCase())}</span><span class="name">${esc(it.loja || "Vendedor não informado")}${it.cidade ? " · " + esc(it.cidade) : ""}</span></div>
           <div id="seller-trust-slot">${sellerTrustBoxHtml(it)}</div>
+          <div id="buy-score-slot">${buyScoreBoxHtml(it)}</div>
           <div class="item-desc">${esc(title)}</div>
           <div class="item-desc-pt" id="item-desc-pt" hidden></div>
           <div class="tags">${tagsHtml({ condicao: it.condicao, destaques: it.destaques }, 10)}${it.frete_gratis ? `<span class="tag tag-good">Frete grátis na China</span>` : ""}</div>
@@ -1660,7 +1850,10 @@ ${url}`, "Link do anúncio copiado!");
       <div class="questions">
         ${QUESTIONS.map(([zh, pt], i) => `<label><input type="checkbox" data-question="${i}" />${esc(pt)}</label>`).join("")}
         <textarea id="note" placeholder="Marque as perguntas. O texto em chinês aparece aqui para você colar na observação do pedido no CSSBuy." aria-label="Recado em chinês"></textarea>
-        <button type="button" class="btn btn-soft btn-sm" data-copy-note>Copiar recado</button>
+        <div class="row">
+          <button type="button" class="btn btn-yellow btn-sm" data-new-item-questions>✓ Perguntas p/ item novo</button>
+          <button type="button" class="btn btn-soft btn-sm" data-copy-note>Copiar recado</button>
+        </div>
       </div>
       <h3>Similares</h3>
       <div id="similar"><p class="hint">Procurando anúncios parecidos…</p><div class="similar-row">${skeletons(4)}</div></div>`);
@@ -1836,6 +2029,14 @@ ${url}`, "Link do anúncio copiado!");
           ${v1 ? `<span class="tag tag-ver">1TB ¥${cny(v1.preco)}</span>` : ""}</div>
         <div class="tags">${linhas}</div>
         <div class="cmp-row"><span>Selos:</span> ${esc(selos)}</div>
+        <div class="cmp-row"><span>Custo no BR (est.):</span> ${(() => {
+          const r = estLandedBrl(it, it.preco_cny);
+          if (!r) return "—";
+          const ec = brPrice > 0 ? (brPrice >= r.total ? ` <span class="save-pos">-${brl(brPrice - r.total)}</span>` : ` <span class="save-neg">+${brl(r.total - brPrice)}</span>`) : "";
+          return `<b>${brl(r.total)}</b>${ec}`;
+        })()}</div>
+        <div class="cmp-row"><span>Compra:</span> ${buyScorePillHtml(it)}</div>
+        ${(it.specs || []).length ? `<div class="cmp-row"><span>Specs:</span> ${esc((it.specs || []).join(" · "))}</div>` : ""}
         <div class="cmp-row"><span>Vendedor:</span> ${esc(it.loja || "—")}${it.cidade ? " · " + esc(it.cidade) : ""}</div>
         <div class="cmp-row"><span>Reputação:</span> ${(() => {
           const ts = trustSummary(it);
@@ -1876,12 +2077,18 @@ ${url}`, "Link do anúncio copiado!");
       if (/^[=+\-@\t]/.test(x)) x = "'" + x;
       return `"${x.replace(/"/g, '""')}"`;
     };
-    const rows = [["codigo", "titulo", "preco_base_cny", "versoes", "condicao", "selos", "vendedor", "reputacao_score", "vendidos", "avaliacao_pct", "cidade", "alertas", "goofish", "cssbuy"]];
+    const rows = [["codigo", "titulo", "preco_base_cny", "custo_br_est", "score_compra", "specs", "versoes", "condicao", "selos", "vendedor", "reputacao_score", "vendidos", "avaliacao_pct", "cidade", "alertas", "goofish", "cssbuy"]];
     for (const it of compareCurrent) {
       const vers = (it.versoes || []).map((v) => `${v.rotulo}${v.preco != null ? "=" + v.preco : ""}`).join(" | ");
       const vinfo = it.vendedor_info || {};
+      const rBr = estLandedBrl(it, it.preco_cny);
+      const sc = it.compra || scoreCompra(it);
       rows.push([
-        it.id, cleanTitle(it.titulo || ""), it.preco_cny, vers, it.condicao || "",
+        it.id, cleanTitle(it.titulo || ""), it.preco_cny,
+        rBr ? rBr.total.toFixed(2) : "",
+        sc && sc.score != null ? sc.score : "",
+        (it.specs || []).join(" | "),
+        vers, it.condicao || "",
         (it.destaques || []).join(" | "), it.loja || "",
         vinfo.confiabilidade && vinfo.confiabilidade.score != null ? vinfo.confiabilidade.score : "",
         vinfo.vendidos != null ? vinfo.vendidos : "",
@@ -2031,7 +2238,7 @@ ${url}`, "Link do anúncio copiado!");
   }
 
   /* ---------- backup ---------- */
-  const BACKUP_KEYS = [LIST_KEY, VARIANT_KEY, CALC_KEY, PREF_KEY, PAGE_KEY, TR_PREF_KEY, RECENT_KEY, COMPARE_KEY, HIST_KEY, WATCH_CFG_KEY];
+  const BACKUP_KEYS = [LIST_KEY, VARIANT_KEY, CALC_KEY, BR_PRICE_KEY, PREF_KEY, PAGE_KEY, TR_PREF_KEY, RECENT_KEY, COMPARE_KEY, HIST_KEY, WATCH_CFG_KEY];
   function exportBackup() {
     const dados = {};
     for (const k of BACKUP_KEYS) dados[k] = load(k, null);
@@ -2223,12 +2430,38 @@ ${url}`, "Link do anúncio copiado!");
            <button type="button" class="btn btn-soft btn-sm" data-import-backup>Importar backup</button>
            <input type="file" id="import-backup" accept=".json,application/json" hidden />
          </div>` : `<div class="row"><button type="button" class="btn btn-soft btn-sm" data-export-backup>Exportar backup (JSON)</button><button type="button" class="btn btn-soft btn-sm" data-import-backup>Importar backup</button><input type="file" id="import-backup" accept=".json,application/json" hidden /></div>`}
+       <div id="saved-searches-box" class="saved-searches"></div>
        <p class="hint row">O botão “Copiar” copia:
          <select data-format-pref aria-label="Formato ao copiar">
            ${Object.entries(FORMAT_NAME).map(([k, v]) => `<option value="${k}"${k === format ? " selected" : ""}>${v}</option>`).join("")}
          </select></p>`,
       true
     );
+    loadSavedSearches();
+  }
+
+  async function loadSavedSearches() {
+    const box = $("#saved-searches-box");
+    if (!box) return;
+    try {
+      const data = await api("/api/watchlist");
+      const buscas = Array.isArray(data.buscas) ? data.buscas : [];
+      if (!buscas.length) {
+        box.innerHTML = `<h3>Alertas de busca</h3><p class="hint">Nenhum alerta salvo. Na tela de busca, clique em <b>🔔 Alerta desta busca</b> para monitorar novos anúncios dentro do seu teto.</p>`;
+        return;
+      }
+      box.innerHTML = `<h3>Alertas de busca (${buscas.length})</h3>` +
+        buscas.map((b) => `<div class="saved-search-row">
+          <span><b>${esc(b.q)}</b>${b.cond ? ` · ${esc(b.cond)}` : ""}${b.max_cny ? ` · até ¥${cny(b.max_cny)}` : ""}${b.min_score ? ` · vend. ${b.min_score}+` : ""}</span>
+          <span>
+            <button type="button" class="btn btn-soft btn-sm" data-search="${esc(b.q)}">Abrir</button>
+            <button type="button" class="btn btn-soft btn-sm" data-remove-search="${esc(b.id)}">Remover</button>
+          </span>
+        </div>`).join("") +
+        `<div class="row" style="margin-top:8px"><button type="button" class="btn btn-yellow btn-sm" data-check-searches>Verificar buscas agora</button></div>`;
+    } catch {
+      box.innerHTML = "";
+    }
   }
 
   function exportCsv() {
@@ -2459,6 +2692,68 @@ ${url}`, "Link do anúncio copiado!");
     const pub = t.closest("[data-published]");
     if (pub) return changeFilters({ published: Number(pub.dataset.published) });
     if (t.closest("#global-toggle")) return changeFilters({ global: !state.filters.global });
+    if (t.closest("#safe-new-btn")) {
+      trustedOnly = true;
+      const box = $("#trusted-only");
+      if (box) box.checked = true;
+      changeFilters({ cond: "novo", ocultar_iscas: true, sem_alertas: true, similares: true, sort: "best" });
+      toast("Modo Compra segura (novo) ativado!");
+      return;
+    }
+    if (t.closest("#save-search-alert-btn")) {
+      if (!state.query) return toast("Faça uma busca primeiro");
+      const maxStr = window.prompt(`Teto de preço em ¥ (CNY) para "${state.query}" (vazio = qualquer):`, state.filters.max || "");
+      if (maxStr === null) return;
+      const scoreStr = window.prompt("Nota mínima do vendedor (0 a 100):", trustedOnly ? "80" : "70");
+      if (scoreStr === null) return;
+      fetch("/api/watchlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ acao: "save-search", q: state.query, cond: state.filters.cond || "novo", max_cny: maxStr, min_score: scoreStr }),
+      })
+        .then((r) => r.json())
+        .then((d) => toast(d.ok ? "Alerta de busca salvo em Minha lista!" : (d.error || "Erro ao salvar")))
+        .catch(() => toast("Erro ao salvar alerta"));
+      return;
+    }
+    if (t.closest("[data-new-item-questions]")) {
+      const note = $("#note");
+      if (note) {
+        note.value = [
+          "请问是全新原封未拆封的吗？不是官翻、不是展示机、也不是拆封未用吧？",
+          "价格是实价吗？不是定金吧？",
+          "有官方发票和质保吗？保修期还有多久？",
+          "请实拍未拆封包装盒和序列号标签的照片。",
+        ].join("\n");
+        toast("Perguntas para item novo preenchidas!");
+      }
+      return;
+    }
+    const rmSearch = t.closest("[data-remove-search]");
+    if (rmSearch) {
+      fetch("/api/watchlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ acao: "remove-search", id: rmSearch.dataset.removeSearch }),
+      }).then(() => loadSavedSearches());
+      return;
+    }
+    if (t.closest("[data-check-searches]")) {
+      toast("Verificando alertas de busca…");
+      fetch("/api/watchlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ acao: "check-searches" }),
+      })
+        .then((r) => r.json())
+        .then((d) => {
+          const n = (d.alertas || []).length;
+          toast(n ? `${n} nova(s) oferta(s) encontrada(s)!` : "Nenhuma oferta nova dentro dos critérios agora.");
+          loadSavedSearches();
+        })
+        .catch(() => toast("Erro ao verificar alertas de busca"));
+      return;
+    }
     if (t.closest("#check-sellers-btn")) return checkSellersBatch(state.items.map((x) => x.id), { manual: true });
     if (t.closest("#expand-toggle")) return changeFilters({ similares: !state.filters.similares });
     if (t.closest("[data-expand-search]")) return changeFilters({ similares: true });
@@ -2535,6 +2830,12 @@ ${url}`, "Link do anúncio copiado!");
         history.replaceState(null, "", urlFor());
         search(true);
       } else loadTab(state.tab);
+      return;
+    }
+    if (t.id === "br-price") {
+      brPrice = Math.max(0, num(t.value));
+      save(BR_PRICE_KEY, brPrice || "");
+      refreshBuyScores();
       return;
     }
     if (t.id === "trusted-only") {
@@ -2696,6 +2997,7 @@ ${url}`, "Link do anúncio copiado!");
     state.pageSize = Number(load(PAGE_KEY, 24)) || 24;
     if (!PAGE_SIZES.includes(state.pageSize)) state.pageSize = 24;
     state.autoTranslate = load(TR_PREF_KEY, true) !== false;
+    brPrice = Math.max(0, num(load(BR_PRICE_KEY, 0)));
     if (els.pageSize) els.pageSize.value = String(state.pageSize);
     if (els.autoTranslate) els.autoTranslate.checked = state.autoTranslate;
     $("#categories").innerHTML = CATEGORIES.map(

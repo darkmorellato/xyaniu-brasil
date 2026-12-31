@@ -648,6 +648,13 @@ class BuscaMultilingueEAmpliacao(unittest.TestCase):
             ["DDR5 4800 32G", "DDR5 4800 32GB", "DDR5 4800 16*2", "DDR5 4800 32G 拆机", "DDR5 4800 32G 全新"],
         )
 
+    def test_gpu_laptop_rtx4090_variantes(self):
+        import translate as tr
+
+        self.assertEqual(tr.traduzir("laptop rtx4090")[0], "4090 笔记本")
+        cands, _ = tr.candidatos("laptop rtx4090")
+        self.assertEqual(cands[:4], ["4090 笔记本", "4090 游戏本", "RTX4090 笔记本", "RTX4090 游戏本"])
+
         self.assertTrue(compra.combina_condicao(compra.enriquecer({"titulo": "DDR5 4800 32G 拆机内存", "preco_cny": 1000}), "usado"))
         self.assertTrue(compra.combina_condicao(compra.enriquecer({"titulo": "DDR5 4800 32G 95新", "preco_cny": 1000}), "usado"))
         self.assertFalse(compra.combina_condicao(compra.enriquecer({"titulo": "DDR5 4800 32G 全新未拆", "preco_cny": 1500}), "usado"))
@@ -759,6 +766,103 @@ class BuscaMultilingueEAmpliacao(unittest.TestCase):
             auto_tradutor.CACHE_FILE = old_file
             auto_tradutor._CACHE = None
             auto_tradutor._DIRTY = False
+
+
+class CompraSeguraNovos(unittest.TestCase):
+    def test_sub_condicao_e_filtro_lacrado(self):
+        lac = compra.enriquecer({"titulo": "DDR5 4800 32G 全新未拆 原封 带发票 在保", "preco_cny": 1200})
+        abe = compra.enriquecer({"titulo": "DDR5 4800 32G 仅拆封 拆封未用", "preco_cny": 1100})
+        tro = compra.enriquecer({"titulo": "iPhone 15 官换 全新", "preco_cny": 3000})
+        self.assertEqual(lac["sub_condicao"], "lacrado")
+        self.assertEqual(abe["sub_condicao"], "aberto_sem_uso")
+        self.assertNotIn("Lacrado", abe["destaques"])
+        self.assertIn("Aberto sem uso", abe["destaques"])
+        self.assertEqual(tro["sub_condicao"], "troca_garantia")
+        self.assertTrue(compra.combina_condicao(lac, "lacrado"))
+        self.assertFalse(compra.combina_condicao(abe, "lacrado"))
+        self.assertFalse(compra.combina_condicao(tro, "lacrado"))
+
+    def test_specs_hardware_ram_e_ecc_negado(self):
+        self.assertEqual(
+            compra.extrair_specs_hardware("三星DDR5 16*2 4800MHz 台式机 无ECC 内存条"),
+            ["2×16 GB", "Desktop (UDIMM)"],
+        )
+        self.assertEqual(
+            compra.extrair_specs_hardware("海力士 DDR5 4800 单条32G 笔记本内存"),
+            ["1×32 GB", "Notebook (SO-DIMM)"],
+        )
+        self.assertIn("ECC / Servidor", compra.extrair_specs_hardware("DDR5 4800 32G 服务器内存 RDIMM ECC"))
+
+    def test_medianas_separadas_e_score_compra_best(self):
+        itens = [
+            compra.enriquecer({"id": "1", "titulo": "DDR5 4800 32G 全新未拆 带发票 在保 包邮", "preco_cny": 1000}),
+            compra.enriquecer({"id": "2", "titulo": "DDR5 4800 32G 全新", "preco_cny": 1200}),
+            compra.enriquecer({"id": "3", "titulo": "DDR5 4800 32G 全新 定金 勿直接拍", "preco_cny": 100}),
+            compra.enriquecer({"id": "4", "titulo": "DDR5 4800 32G 拆机 95新", "preco_cny": 700}),
+            compra.enriquecer({"id": "5", "titulo": "DDR5 4800 32G 二手 90新", "preco_cny": 600}),
+        ]
+        itens[0]["vendedor_info"] = {"confiabilidade": {"score": 98, "nivel": "muito_confiavel"}}
+        itens[1]["vendedor_info"] = {"confiabilidade": {"score": 45, "nivel": "atencao"}}
+        meds = compra.calcular_medianas(itens)
+        self.assertEqual(meds["novos"], 1100.0)  # ignora item 3 (sinal)
+        self.assertEqual(meds["usados"], 650.0)
+
+        sc1 = compra.avaliar_compra(itens[0], meds["novos"])
+        sc2 = compra.avaliar_compra(itens[1], meds["novos"])
+        sc3 = compra.avaliar_compra(itens[2], meds["novos"])
+        self.assertEqual(sc1["nivel"], "otima")
+        self.assertGreater(sc1["score"], sc2["score"])
+        self.assertEqual(sc3["nivel"], "cuidado")
+
+        params = server._ler_params({"q": ["ddr5 4800 32g"], "sort": ["best"], "condicao": ["novo"]})
+        filtrados, _occ, _m = server.filtrar(itens, params, direto=False)
+        self.assertEqual(filtrados[0]["id"], "1")
+
+    def test_watchlist_alertas_de_busca(self):
+        old_w, old_a = server.WATCH_FILE, server.WATCH_ALERTS_FILE
+        try:
+            for f in (old_w, old_a):
+                if os.path.exists(f):
+                    os.unlink(f)
+            obj, st = server.do_watchlist(payload={
+                "acao": "save-search", "q": "memoria ddr5 4800 32 gb", "cond": "lacrado", "max_cny": 1300, "min_score": 80
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(len(obj["buscas"]), 1)
+            bid = obj["buscas"][0]["id"]
+            self.assertEqual(obj["buscas"][0]["cond"], "lacrado")
+            obj2, st2 = server.do_watchlist(payload={"acao": "remove-search", "id": bid})
+            self.assertEqual(st2, 200)
+            self.assertEqual(obj2["buscas"], [])
+        finally:
+            for f in (old_w, old_a):
+                if os.path.exists(f):
+                    os.unlink(f)
+
+    def test_cache_antigo_nunca_sobrescrito_e_resgate_quando_hubbuy_falha(self):
+        server.PAGE_CACHE.clear()
+        saved_item = bruto("1110000000999", "联想拯救者 4090 笔记本 全新未拆", "18999")
+        server.PAGE_CACHE[("4090 笔记本", 1)] = (server.time.time() - 3600, [saved_item])
+        # vazio transitorio nao deve apagar o cache bom
+        with mock.patch.object(server.bg, "buscar_pagina", return_value=[]):
+            res = server._hubbuy_raw("4090 笔记本", page=1, zero_retries=0)
+        self.assertEqual(res, [])
+        self.assertEqual(len(server.PAGE_CACHE[("4090 笔记本", 1)][1]), 1)
+
+        # quando Hubbuy devolve vazio ou erro, do_search resgata o cache antigo
+        with mock.patch.object(server.compra, "cotacao", return_value=COTACAO), mock.patch.object(
+            server.gd, "hitnum", return_value=18372
+        ), mock.patch.object(
+            server.bg, "buscar_pagina", side_effect=RuntimeError("timeout")
+        ), mock.patch.object(server, "_refresh_page_bg"):
+            # forca expirar alem do stale-while-revalidate de 1h para testar o caminho de fallback
+            server.PAGE_CACHE[("4090 笔记本", 1)] = (server.time.time() - 7200, [saved_item])
+            obj, st = server.do_search({"q": ["laptop rtx4090"]})
+        self.assertEqual(st, 200)
+        self.assertTrue(obj["em_cache_antigo"])
+        self.assertEqual(obj["itens"][0]["id"], "1110000000999")
+        self.assertIn("4090 笔记本", obj["consultas_sugeridas"])
+        self.assertIn("4090 游戏本", obj["consultas_sugeridas"])
 
 
 if __name__ == "__main__":

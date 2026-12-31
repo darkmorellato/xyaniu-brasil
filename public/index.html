@@ -91,6 +91,7 @@
             <button type="button" class="filter-item"><span data-label>Relevância</span><i class="caret"></i></button>
             <div class="menu">
               <button type="button" data-sort="relevance">Relevância</button>
+              <button type="button" data-sort="best">★ Melhor custo-benefício</button>
               <button type="button" data-sort="modify" data-login>Atualizados há pouco</button>
               <button type="button" data-sort="credit" data-login>Crédito do vendedor</button>
             </div>
@@ -110,6 +111,7 @@
             <div class="menu">
               <button type="button" data-sort="price">Menor para maior</button>
               <button type="button" data-sort="-price">Maior para menor</button>
+              <button type="button" data-sort="best">★ Melhor custo-benefício</button>
               <button type="button" data-sort="deal">⚡ Oportunidades (vs mediana)</button>
             </div>
           </div>
@@ -119,6 +121,10 @@
             <input id="max" type="number" min="0" step="any" placeholder="¥ máx" aria-label="Preço máximo em yuan" />
             <button type="submit">OK</button>
           </form>
+          <label class="br-price-box" title="Informe quanto o mesmo produto custa no Brasil (R$) para ver a economia estimada em cada card">
+            <span>BR</span>
+            <input id="br-price" type="number" min="0" step="any" placeholder="R$ no BR" aria-label="Preço de referência no Brasil em reais" />
+          </label>
           <div class="dropdown" data-dropdown="cap">
             <button type="button" class="filter-item"><span data-label>Capacidade</span><i class="caret"></i></button>
             <div class="menu">
@@ -133,6 +139,7 @@
             <button type="button" class="filter-item"><span data-label>Estado</span><i class="caret"></i></button>
             <div class="menu">
               <button type="button" data-cond="">Qualquer estado (novos + usados)</button>
+              <button type="button" data-cond="lacrado">🔒 Somente lacrado (全新未拆)</button>
               <button type="button" data-cond="novo">Somente novo (全新)</button>
               <button type="button" data-cond="usado">Somente usado / retirada (二手/拆机)</button>
               <button type="button" data-cond="99">99新 ou melhor</button>
@@ -140,6 +147,7 @@
             </div>
           </div>
           <div class="chip-group">
+            <button type="button" id="safe-new-btn" class="chip chip-preset" aria-pressed="false" title="Ativa: Somente novo + Sem iscas + Sem alertas + Ampliar busca + Só vendedores confiáveis + Ordenar por Melhor custo-benefício">★ Compra segura (novo)</button>
             <button type="button" id="check-sellers-btn" class="chip" title="Consulta nota, vendas, avaliações e verificação de identidade dos vendedores da página">🛡 Checar vendedores</button>
             <button type="button" id="expand-toggle" class="chip" aria-pressed="false" title="Busca em chinês, inglês e variações do termo em paralelo">🌐 Ampliar busca</button>
             <button type="button" id="global-toggle" class="chip" aria-pressed="false">🌍 Global / HK</button>
@@ -166,6 +174,7 @@
           <label><input type="checkbox" data-flag="sem_alertas" />Só sem alertas</label>
           <label title="Busca ao mesmo tempo em chinês, inglês e variações do modelo"><input type="checkbox" data-flag="similares" />Ampliar busca (PT/EN/中文)</label>
           <label title="Após checar os vendedores, destaca/filtra apenas quem tem nota de confiabilidade 60+"><input type="checkbox" id="trusted-only" />🛡 Só vendedores confiáveis (60+)</label>
+          <button type="button" class="link-btn" id="save-search-alert-btn" title="Salva esta busca na Minha lista com teto de preço e aviso via webhook opcional">🔔 Alerta desta busca</button>
           <label title="Mostra apenas anúncios de daigou (代购): compra por encomenda, frete do exterior, duty-free"><input type="checkbox" data-flag="so_daigou" />🛍 Só daigou 代购</label>
           <label class="tr-toggle" title="Traduz os títulos dos anúncios do chinês para o português"><input type="checkbox" id="auto-translate" checked />Traduzir anúncios (PT)</label>
         </div>

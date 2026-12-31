@@ -162,6 +162,27 @@ code { background: var(--soft); border-radius: 6px; padding: 1px 6px; font-size:
 .chip { height: 32px; padding: 0 14px; border-radius: 20px; background: var(--soft); font-weight: 600; margin-left: auto; }
 .chip-group .chip { margin-left: 0; }
 .chip.active { background: var(--yellow); box-shadow: inset 0 0 0 1.5px var(--ink); }
+.chip-preset { background: #1f1f1f; color: #ffe60f; }
+.chip-preset.active { background: var(--yellow); color: var(--ink); box-shadow: inset 0 0 0 2px var(--ink); }
+.br-price-box { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 700; color: #555; }
+.br-price-box input { width: 88px; height: 32px; border: 1px solid #e3e3e3; border-radius: 8px; padding: 0 8px; outline: 0; font-size: 12px; }
+.br-price-box input:focus { border-color: var(--ink); }
+.card-landed { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 3px; font-size: 11.5px; color: #555; }
+.save-pos { background: #e8fff0; border: 1px solid #6fd39a; color: #0f7a43; font-size: 10.5px; font-weight: 800; padding: 0 5px; border-radius: 5px; }
+.save-neg { background: #fff4ec; border: 1px solid #f2b799; color: #a14313; font-size: 10.5px; font-weight: 700; padding: 0 5px; border-radius: 5px; }
+.buy-score-pill { display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; font-weight: 800; line-height: 16px; padding: 1px 6px; border-radius: 5px; white-space: nowrap; }
+.buy-otima { background: #e8fff0; border: 1px solid #35b56f; color: #0b6837; }
+.buy-boa { background: #eef6ff; border: 1px solid #8ab4f8; color: #174ea6; }
+.buy-avaliar { background: #fff7e6; border: 1px solid #ffd591; color: #a35a00; }
+.buy-cuidado { background: #fff0ee; border: 1px solid #ffb4a8; color: #c4270c; }
+.tag-lacrado { background: #e8fff0; border-color: #6fd39a; color: #0f7a43; font-weight: 700; }
+.tag-spec { background: #f2f4fa; border-color: #cfd7ec; color: #314472; font-weight: 700; }
+.buy-score-box { margin: 8px 0 6px; padding: 9px 12px; border-radius: 12px; border: 1px solid #ececec; background: #fffdf2; }
+.buy-score-box ul { margin: 4px 0 0; padding-left: 16px; font-size: 11.5px; color: #555; line-height: 1.5; }
+.saved-searches { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.saved-search-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding: 7px 0; border-bottom: 1px solid #f2f2f2; font-size: 12.5px; }
+.goofish-links { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 12px; }
+.goofish-links .btn { text-decoration: none; }
 .check-row { display: flex; flex-wrap: wrap; gap: 10px 18px; padding: 10px 0 8px 2px; }
 .check-row label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
 .check-row label.disabled { color: #bbb; cursor: not-allowed; }
