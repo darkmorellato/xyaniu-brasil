@@ -843,29 +843,98 @@ def _parse_awesome_detail(data: dict, iid: str, taxa: float | None) -> dict:
                     if txt and txt not in seller_tags:
                         seller_tags.append(_clean(txt))
     try:
-        resposta = float(seller_do.get("replyIn24hRatioDouble") or seller_do.get("replyRatio24h") or 0)
+        resposta = float(seller_do.get("replyIn24hRatioDouble") or 0)
     except (TypeError, ValueError):
         resposta = 0
+    if not resposta:
+        m_resp = re.search(r"(\d+(?:\.\d+)?)", str(seller_do.get("replyRatio24h") or ""))
+        if m_resp:
+            resposta = float(m_resp.group(1)) / 100.0
+
     def _int_ou(valor):
         try:
+            if valor in (None, ""):
+                return None
             return int(float(valor))
         except (TypeError, ValueError):
-            return valor
+            return None
+
+    def _trad_tempo_zh(txt):
+        s = _clean(txt)
+        if not s:
+            return ""
+        s = s.replace("刚刚来过", "online agora").replace("刚刚", "agora")
+        s = s.replace("来过", " atrás")
+        s = s.replace("分钟前", " min").replace("小时前", " h").replace("天前", " d")
+        s = s.replace("分钟内", " min").replace("小时内", " h").replace("天内", " d")
+        s = s.replace("分钟", " min").replace("小时", " h").replace("天", " d").replace("秒", " s")
+        s = re.sub(r"\s+", " ", s).strip()
+        if s.endswith("atrás") and not s.startswith(("online", "visto")):
+            s = "visto há " + s[:-5].strip()
+        return s
+
+    def _trad_zhima(nome):
+        n = _clean(nome)
+        mapa = {
+            "信用极好": "Crédito excelente",
+            "信用优秀": "Crédito ótimo",
+            "信用良好": "Crédito bom",
+            "信用中等": "Crédito médio",
+            "信用一般": "Crédito regular",
+        }
+        return mapa.get(n, n)
+
+    remark = seller_do.get("remarkDO") or b2c_seller.get("remarkDO") or {}
+    zhima_info = seller_do.get("zhimaLevelInfo") or b2c_seller.get("zhimaLevelInfo") or {}
+    credit_tag = seller_do.get("idleFishCreditTag") or b2c_seller.get("idleFishCreditTag") or {}
+    credit_tp = credit_tag.get("trackParams") or {} if isinstance(credit_tag, dict) else {}
+
+    m_pct = re.search(r"(\d+(?:\.\d+)?)", str(_first(seller_do.get("newGoodRatioRate"), b2c_seller.get("newGoodRatioRate"))))
+    av_pct = round(float(m_pct.group(1))) if m_pct else None
+    av_boas = _int_ou(remark.get("sellerGoodRemarkCnt")) if isinstance(remark, dict) else None
+    av_ruins = _int_ou(remark.get("sellerBadRemarkCnt")) if isinstance(remark, dict) else None
+    av_padrao = _int_ou(remark.get("sellerDefaultRemarkCnt")) if isinstance(remark, dict) else None
+    if av_pct is None and av_boas is not None and av_ruins is not None and (av_boas + av_ruins) > 0:
+        av_pct = round(100 * av_boas / (av_boas + av_ruins))
 
     vendedor_info = {
         "total_itens": _int_ou(_first(seller_do.get("itemCount"), b2c_seller.get("itemCount"))),
         "vendidos": _int_ou(_first(seller_do.get("hasSoldNumInteger"), b2c_seller.get("hasSoldNumInteger"))),
         "resposta": round(resposta * 100) if resposta else "",
+        "tempo_resposta": _trad_tempo_zh(_first(seller_do.get("replyInterval"), b2c_seller.get("replyInterval"))),
+        "ultima_visita": _trad_tempo_zh(_first(seller_do.get("lastVisitTime"), b2c_seller.get("lastVisitTime"))),
+        "dias_conta": _int_ou(_first(seller_do.get("userRegDay"), b2c_seller.get("userRegDay"))),
+        "avaliacao_pct": av_pct,
+        "av_boas": av_boas,
+        "av_ruins": av_ruins,
+        "av_padrao": av_padrao,
+        "zhima_auth": bool(_first(seller_do.get("zhimaAuth"), b2c_seller.get("zhimaAuth"))) if (
+            "zhimaAuth" in seller_do or "zhimaAuth" in b2c_seller
+        ) else None,
+        "zhima_nivel": _trad_zhima(zhima_info.get("levelName")) if isinstance(zhima_info, dict) else "",
+        "zhima_codigo": _clean(zhima_info.get("levelCode")) if isinstance(zhima_info, dict) else "",
+        "nivel_vendedor": _int_ou(credit_tp.get("sellerLevel")),
+        "identidade_verificada": any("实人认证" in t for t in seller_tags),
+        "loja_pro": bool(_first(seller_do.get("yxpPro"), b2c_seller.get("yxpPro"))) if (
+            "yxpPro" in seller_do or "yxpPro" in b2c_seller
+        ) else None,
         "assinatura": _clean(seller_do.get("signature")),
         "resumo": _clean(_first(seller_do.get("xianyuSummary"), b2c_seller.get("xianyuSummary")))[:200],
         "tags": seller_tags[:6],
     }
+    vendedor_info = {k: v for k, v in vendedor_info.items() if v not in (None, "", [])}
+    try:
+        import compra as _compra
+
+        vendedor_info["confiabilidade"] = _compra.avaliar_vendedor(vendedor_info)
+    except Exception:  # noqa: BLE001
+        pass
     extra = {
         "imagens": imagens,
         "seller_id": str(seller_id) if seller_id and "*" not in str(seller_id) else "",
         "avatar_vendedor": _https(_clean(avatar)),
         "vendedor_itens": seller_itens,
-        "vendedor_info": {k: v for k, v in vendedor_info.items() if v not in (None, "", [])},
+        "vendedor_info": vendedor_info,
         "fonte": "goofish",
     }
     base = _base_item(iid, title, price, imagens[0] if imagens else "", seller, city, taxa, None, extra)

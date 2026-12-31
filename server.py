@@ -57,7 +57,7 @@ import translate as tr  # noqa: E402
 import compra  # noqa: E402
 import auto_tradutor as autotr  # noqa: E402
 
-sim.configure(bg.buscar_pagina)
+sim.configure(lambda *a, **k: bg.buscar_pagina(*a, **k))
 
 GOOFISH_HIT_CACHE = {}
 GOOFISH_HIT_TTL = 600
@@ -368,9 +368,9 @@ def _hubbuy_raw(termo, page=1, zero_retries=2, timeout=20):
     if erro and not respondeu:
         raise erro
     if respondeu and not erro:
-        # cache negativo curto (90s): evita repetir consultas que voltam vazias
+        # cache negativo bem curto (15s): o Hubbuy oscila e devolve vazio transitorio
         with CACHE_LOCK:
-            PAGE_CACHE[chave] = (time.time() - (PAGE_TTL - 90), [])
+            PAGE_CACHE[chave] = (time.time() - (PAGE_TTL - 15), [])
     return []
 
 
@@ -457,9 +457,11 @@ def _ler_params(params):
         limit=max(1, min(inteiro("limit", 30), 60)),
         page=max(1, inteiro("page", 1)),
         sort=sort if sort in SORTS_LOCAIS + SORTS_DIRETOS else "relevance",
-        similares=flag("similares"),
+        similares=flag("similares") or flag("ampliar"),
+        usar_original=flag("usar_original"),
+        idioma=texto("idioma", "auto").lower() if texto("idioma", "auto").lower() in ("auto", "pt", "en", "zh") else "auto",
         global_=flag("global"),
-        cond=cond if cond in ("novo", "99", "95") else "",
+        cond=cond if cond in ("novo", "99", "95", "usado") else "",
         ocultar_iscas=flag("ocultar_iscas"),
         sem_alertas=flag("sem_alertas"),
         so_daigou=flag("so_daigou"),
@@ -470,7 +472,7 @@ def _ler_params(params):
 
 
 def _buscar_direto(p, consultas, taxa):
-    """Goofish oficial. Devolve (itens, consulta_usada); levanta se tudo falhar."""
+    """Goofish oficial. Devolve (itens, consulta_usada, consultas_buscadas); levanta se tudo falhar."""
     def um(termo):
         return gd.search(
             termo,
@@ -484,16 +486,17 @@ def _buscar_direto(p, consultas, taxa):
             price_max=p.pmax,
         )
 
-    if p.global_:
-        itens, erros = _coletar_paralelo(um, consultas)
+    if p.global_ or p.similares:
+        alvo = list(consultas)[: (6 if p.global_ else 4)]
+        itens, erros = _coletar_paralelo(um, alvo)
         if erros and not itens:
             raise gd.GoofishError(erros[0])
-        return itens, consultas[0]
+        return itens, alvo[0], alvo
     for termo in consultas:
         itens = um(termo)
         if itens:
-            return itens, termo
-    return [], consultas[0]
+            return itens, termo, [termo]
+    return [], consultas[0], [consultas[0]]
 
 
 def _variacoes_formato(q):
@@ -503,9 +506,11 @@ def _variacoes_formato(q):
     joined = re.sub(r"(?<=[A-Za-z])\s+(?=\d)", "", q)
     if joined != q:
         out.append(joined)
-    sep = re.sub(r"(?<=[A-Za-z])(?=\d)", " ", q)
-    if sep != q:
-        out.append(sep)
+    # nao separa siglas de hardware/capacidade como DDR5 -> DDR 5 ou 32GB -> 32 GB
+    if not re.search(r"\b(?:ddr[345]|pc[45]|gddr\d|hbm\d|wifi\d|lpddr\d)\b", q, re.I):
+        sep = re.sub(r"(?<=[A-Za-z])(?=\d)", " ", q)
+        if sep != q:
+            out.append(sep)
     return out
 
 
@@ -523,22 +528,31 @@ def _candidatos_busca(q, primaria, extras, limite=3):
             cands.append(x)
 
     add(primaria)
+    # Prioriza variacoes curadas (traducao remota, EN, 32GB, 16*2, 拆机, 全新)
+    for v in extras or []:
+        add(v)
+        if len(cands) >= limite:
+            return cands[:limite]
     add(q)
     for base in list(cands):
         for v in _variacoes_formato(base):
             add(v)
             if len(cands) >= limite:
                 return cands[:limite]
-    # fallback: ultimo token de modelo (ex.: "rtx 3060" -> "3060")
+    # fallback: ultimo token de modelo (ex.: "rtx 3060" -> "3060"), ignorando capacidades soltas ("32G", "1TB")
     for base in [primaria, q]:
         toks = [t for t in re.split(r"\s+", base) if t]
         if len(toks) > 1:
             last = toks[-1]
-            if len(last) >= 3 and any(ch.isdigit() for ch in last):
+            if (
+                len(last) >= 3
+                and any(ch.isdigit() for ch in last)
+                and not re.match(r"^\d+(?:tb|gb|t|g|mhz)$", last, re.I)
+            ):
                 add(last)
                 if len(cands) >= limite:
                     return cands[:limite]
-    for v in extras + bg.gerar_variantes(q, 4) + bg.gerar_variantes(primaria, 3):
+    for v in bg.gerar_variantes(q, 4) + bg.gerar_variantes(primaria, 3):
         add(v)
         if len(cands) >= limite:
             break
@@ -600,47 +614,98 @@ def _corrida_hubbuy(cands, page, deadline=10, timeout=11, hedge=4.0):
     return achado, (None if (achado or respondeu) else erro)
 
 
+HUBBUY_PAGE_FULL = 8  # Hubbuy limita cada pagina do Xianyu a 10 anuncios
+
+
 def _buscar_hubbuy(p, consultas, extras, taxa):
     """Hubbuy (sem login). Devolve dict com itens crus e o que foi usado."""
-    r = {"itens": [], "tamanho": 0, "consulta": consultas[0], "variacoes": False, "erro": None}
+    r = {
+        "itens": [],
+        "tamanho": 0,
+        "consulta": consultas[0],
+        "consultas_buscadas": [],
+        "variacoes": False,
+        "erro": None,
+    }
 
     if p.global_:
-        raw, erros = _coletar_paralelo(lambda t: _fetch_hubbuy(t, p.page, 1, 14), consultas)
+        raw, erros = _coletar_paralelo(
+            lambda t: _fetch_hubbuy(t, p.page, 1, 14), consultas, timeout=28, workers=2
+        )
         r["itens"] = build_items(raw, taxa, None, None)
         r["tamanho"] = len(raw)
+        r["consultas_buscadas"] = list(consultas)
         r["erro"] = erros[0] if erros and not raw else None
         return r
 
+    # Modo ampliado (PT/EN/ZH + variacoes): usa concorrencia moderada (workers=2)
+    # porque o Hubbuy devolve vazio transitorio quando recebe muitas chamadas juntas.
+    if p.similares:
+        variantes = _candidatos_busca(p.q, consultas[0], extras, limite=5)
+        raw_partes, erros = [], []
+
+        def _buscar_var(termo):
+            res = _fetch_hubbuy(termo, p.page, 1, 16)
+            return [(termo, res)] if res else []
+
+        pares, erros = _coletar_paralelo(_buscar_var, variantes, timeout=30, workers=2)
+        usadas = []
+        for termo, lote in pares:
+            if termo not in usadas:
+                usadas.append(termo)
+            raw_partes.extend(lote)
+        if raw_partes:
+            r["consulta"] = usadas[0]
+            r["consultas_buscadas"] = usadas
+            r["variacoes"] = len(usadas) > 1 or usadas[0].lower() != p.q.lower()
+            r["tamanho"] = max((len(lote) for _, lote in pares), default=0)
+            r["itens"] = build_items(raw_partes, taxa, None, None)
+            if p.page <= 2:
+                threading.Thread(target=_prefetch_pagina, args=(usadas[0], p.page + 1), daemon=True).start()
+            return r
+        r["erro"] = erros[0] if erros else None
+        r["consultas_buscadas"] = list(variantes)
+        return r
+
     cands = _candidatos_busca(p.q, consultas[0], extras, limite=3)
-    achado, erro_msg = _corrida_hubbuy(cands, p.page, deadline=10, timeout=11, hedge=3.5)
+    # Hubbuy devolve no maximo 10 itens por pagina: busca multiplas paginas conforme limit
+    pages_needed = max(1, min(4, (p.limit + 9) // 10))
+    start_page = (p.page - 1) * pages_needed + 1
+
+    achado, erro_msg = _corrida_hubbuy(cands, start_page, deadline=12, timeout=13, hedge=4.0)
     if not achado and erro_msg:
         # so tenta segunda chance se a primeira falhou de verdade (erro/timeout)
-        achado, erro_msg = _corrida_hubbuy(cands[:2], p.page, deadline=6, timeout=8, hedge=2.5)
+        achado, erro_msg = _corrida_hubbuy(cands[:2], start_page, deadline=8, timeout=10, hedge=3.0)
 
     raw = []
+    ultimo_tamanho = 0
     if achado:
         termo, raw = achado
+        ultimo_tamanho = len(raw)
         r["consulta"] = termo
+        r["consultas_buscadas"] = [termo]
         r["variacoes"] = termo.lower() != p.q.lower()
-        if p.page <= 2:
-            threading.Thread(target=_prefetch_pagina, args=(termo, p.page + 1), daemon=True).start()
+        for offset in range(1, pages_needed):
+            if ultimo_tamanho < HUBBUY_PAGE_FULL:
+                break
+            try:
+                mais_raw = _fetch_hubbuy(termo, start_page + offset, 1, 12)
+            except Exception:  # noqa: BLE001
+                break
+            if not mais_raw:
+                ultimo_tamanho = 0
+                break
+            raw = list(raw) + list(mais_raw)
+            ultimo_tamanho = len(mais_raw)
+        if p.page <= 2 and ultimo_tamanho >= HUBBUY_PAGE_FULL:
+            threading.Thread(
+                target=_prefetch_pagina, args=(termo, start_page + pages_needed), daemon=True
+            ).start()
     else:
         r["erro"] = erro_msg
 
-    r["tamanho"] = len(raw)
+    r["tamanho"] = ultimo_tamanho if achado else 0
     r["itens"] = build_items(raw, taxa, None, None)
-
-    # "Buscar similares": junta variacoes da consulta na pagina 1
-    if p.similares and p.page == 1:
-        usadas = {r["consulta"].lower(), p.q.lower()}
-        variantes = [v for v in extras if v.lower() not in usadas][:3]
-        mais, _ = _coletar_paralelo(
-            lambda t: _fetch_hubbuy(t, 1, 0, 8), variantes, timeout=6, workers=3
-        )
-        novos = build_items(mais, taxa, None, None)
-        if novos:
-            r["itens"] += novos
-            r["variacoes"] = True
     return r
 
 
@@ -703,8 +768,23 @@ def do_search(params):
     info = get_rate(session)
     taxa = 1.0 / info["cny_brl"] if info["cny_brl"] else None
 
-    # Traducao PT/EN -> ZH e candidatas de busca
-    cands, termos = tr.candidatos(p.q)
+    # Traducao PT/EN -> ZH (dicionario local + fallback remoto) e candidatas de busca
+    traducao_remota = False
+    traducao_en = None
+    if getattr(p, "usar_original", False):
+        cands = [p.q]
+        _, termos = tr.traduzir(p.q)
+    else:
+        exp = tr.candidatos_ampliados(
+            p.q,
+            tradutor_fn=lambda txt, de, para: autotr.traduzir(txt, de=de, para=para, timeout=5),
+            ampliar=p.similares,
+            idioma=getattr(p, "idioma", "auto"),
+        )
+        cands = exp["cands"]
+        termos = exp["termos"]
+        traducao_remota = exp["traducao_remota"]
+        traducao_en = exp["traducao_en"]
     primaria = cands[0] if cands else p.q
     extras = []
     for v in cands[1:] + bg.gerar_variantes(p.q, 4) + bg.gerar_variantes(primaria, 3):
@@ -725,17 +805,23 @@ def do_search(params):
 
     itens, fonte, goofish_erro = [], "hubbuy", None
     consulta_usada, usou_variacoes, tamanho = primaria, False, 0
+    consultas_buscadas = []
 
     # 1) Goofish oficial se ha cookie de login (`unb`) ou GOOFISH_FORCE_DIRECT=1
     if gd.available():
         diretas = list(consultas)
-        if not p.global_ and primaria.lower() != p.q.lower():
+        if p.similares and not p.global_:
+            for v in extras:
+                if v.lower() not in {d.lower() for d in diretas}:
+                    diretas.append(v)
+        elif not p.global_ and primaria.lower() != p.q.lower():
             diretas.append(p.q)
         try:
-            itens, consulta_usada = _buscar_direto(p, diretas, taxa)
+            itens, consulta_usada, consultas_buscadas = _buscar_direto(p, diretas, taxa)
             guardar(itens)
             tamanho = len(itens)
             fonte = "goofish"
+            usou_variacoes = len(consultas_buscadas) > 1
         except Exception as e:  # noqa: BLE001
             goofish_erro = str(e)
 
@@ -744,12 +830,14 @@ def do_search(params):
         r = _buscar_hubbuy(p, consultas, extras, taxa)
         itens, tamanho = r["itens"], r["tamanho"]
         consulta_usada, usou_variacoes = r["consulta"], r["variacoes"]
+        consultas_buscadas = r.get("consultas_buscadas") or ([consulta_usada] if consulta_usada else [])
         if not itens and r["erro"]:
             return {"error": f"O Hubbuy não respondeu: {r['erro']}"}, 502
 
     direto = fonte == "goofish"
     compra.marcar_precos_fora_do_padrao(itens)
     itens, ocultados = filtrar(itens, p, direto)
+    total_bruto = len(itens)
 
     ignorados = []
     if not direto:
@@ -759,7 +847,7 @@ def do_search(params):
         if p.publicado:
             ignorados.append("publicado")
 
-    has_more = tamanho >= 15 or len(itens) > p.limit
+    has_more = tamanho >= HUBBUY_PAGE_FULL or len(itens) > p.limit
     itens = itens[: p.limit]
     total_oficial = total_em_cache
 
@@ -768,11 +856,16 @@ def do_search(params):
         "itens": itens,
         "cny_brl": info["cny_brl"],
         "total": len(itens),
+        "total_bruto": total_bruto,
         "fonte": fonte,
         "goofish_total": total_oficial,
         "goofish_erro": goofish_erro,
         "consulta_usada": consulta_usada,
+        "consultas_buscadas": consultas_buscadas,
         "consulta_traduzida": primaria if primaria.lower() != p.q.lower() else None,
+        "traducao_remota": traducao_remota,
+        "traducao_en": traducao_en,
+        "usar_original": getattr(p, "usar_original", False),
         "usou_similares": usou_variacoes,
         "termos": termos,
         "has_more": has_more,
@@ -924,11 +1017,40 @@ def do_suggest(params):
     q = (params.get("q") or [""])[0].strip()
     if not q:
         return {"error": "Informe o termo de busca."}, 400
+    traduzida, _ = tr.traduzir(q)
+    consulta_trad = traduzida if (traduzida.lower() != q.lower() and tr.tem_chines(traduzida)) else None
+    sugestoes, vistos, erro = [], set(), None
+
+    def _add(txt, origem="goofish"):
+        txt = (txt or "").strip()
+        k = txt.lower()
+        if txt and k not in vistos:
+            vistos.add(k)
+            sugestoes.append({"text": txt, "origem": origem})
+
+    if consulta_trad:
+        _add(consulta_trad, "traducao")
+        try:
+            for s in gd.suggest(consulta_trad) or []:
+                _add(s.get("text") if isinstance(s, dict) else str(s), "goofish")
+        except gd.GoofishError as e:
+            erro = e
+
     try:
-        sugestoes = gd.suggest(q)
+        for s in gd.suggest(q) or []:
+            _add(s.get("text") if isinstance(s, dict) else str(s), "goofish")
     except gd.GoofishError as e:
-        return {"error": f"Sugestoes do Goofish: {e}"}, 502
-    return {"query": q, "sugestoes": sugestoes, "fonte": "goofish"}, 200
+        if not sugestoes:
+            erro = e
+
+    if not sugestoes and erro:
+        return {"error": f"Sugestoes do Goofish: {erro}"}, 502
+    return {
+        "query": q,
+        "consulta_traduzida": consulta_trad,
+        "sugestoes": sugestoes[:10],
+        "fonte": "goofish",
+    }, 200
 
 
 def do_link(params):
@@ -1039,6 +1161,92 @@ def do_item(params):
     return {
         "error": "Detalhe indisponível agora. Busque o anúncio primeiro para carregá-lo no cache."
     }, 404
+
+
+def do_sellers(payload):
+    """Consulta reputacao/confiabilidade dos vendedores em lote usando cache de detalhe."""
+    raw_ids = (payload or {}).get("ids") if isinstance(payload, dict) else []
+    if not isinstance(raw_ids, list):
+        return {"error": "Informe uma lista 'ids'."}, 400
+    ids, vistos = [], set()
+    for x in raw_ids:
+        oid = re.sub(r"\D", "", str(x or ""))
+        if oid and oid not in vistos:
+            vistos.add(oid)
+            ids.append(oid)
+        if len(ids) >= 24:
+            break
+    if not ids:
+        return {"vendedores": {}, "erros": 0}, 200
+
+    now = time.time()
+    vendedores, faltando = {}, []
+    with CACHE_LOCK:
+        for oid in ids:
+            hit = ITEM_DETAIL_CACHE.get(oid)
+            if hit and now - hit[0] < ITEM_DETAIL_TTL:
+                det = hit[1]
+                vendedores[oid] = {
+                    "vendedor_info": det.get("vendedor_info") or {},
+                    "loja": det.get("loja") or "",
+                    "cidade": det.get("cidade") or "",
+                    "seller_id": det.get("seller_id") or "",
+                    "avatar_vendedor": det.get("avatar_vendedor") or "",
+                }
+            else:
+                faltando.append(oid)
+
+    erros = 0
+    if faltando:
+        info = get_rate(bg.requests.Session())
+        taxa = 1.0 / info["cny_brl"] if info["cny_brl"] else None
+        bloqueado = threading.Event()
+
+        def _buscar_um(oid):
+            if bloqueado.is_set():
+                return oid, None, "skip"
+            try:
+                det = gd.detail_public(oid, taxa=taxa)
+            except gd.GoofishRiskError as e:
+                bloqueado.set()
+                return oid, None, str(e)
+            except Exception as e:  # noqa: BLE001
+                return oid, None, str(e)
+            if det and isinstance(det, dict):
+                with CACHE_LOCK:
+                    cached = ITEM_CACHE.get(oid) or {}
+                    merged = dict(cached)
+                    for k, v in det.items():
+                        if v not in (None, "", []):
+                            merged[k] = v
+                    ITEM_CACHE[oid] = merged
+                    ITEM_DETAIL_CACHE[oid] = (time.time(), merged)
+                return oid, merged, None
+            return oid, None, "vazio"
+
+        ex = cf.ThreadPoolExecutor(max_workers=min(3, len(faltando)))
+        try:
+            futs = [ex.submit(_buscar_um, oid) for oid in faltando]
+            cf.wait(futs, timeout=16)
+            for f in futs:
+                if not f.done():
+                    erros += 1
+                    continue
+                oid, det, err = f.result()
+                if det:
+                    vendedores[oid] = {
+                        "vendedor_info": det.get("vendedor_info") or {},
+                        "loja": det.get("loja") or "",
+                        "cidade": det.get("cidade") or "",
+                        "seller_id": det.get("seller_id") or "",
+                        "avatar_vendedor": det.get("avatar_vendedor") or "",
+                    }
+                elif err and err != "skip":
+                    erros += 1
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+
+    return {"vendedores": vendedores, "erros": erros}, 200
 
 
 def do_message(payload):
@@ -1543,6 +1751,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/image-search":
             try:
                 obj, status = do_image_search(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/sellers":
+            try:
+                obj, status = do_sellers(payload)
             except Exception as e:  # noqa: BLE001
                 obj, status = {"error": f"Erro interno: {e}"}, 500
             return self._json(obj, status)

@@ -332,9 +332,141 @@ def combina_condicao(item, cond):
     if not cond:
         return True
     nota = item.get("nota_condicao")
+    if cond == "usado":
+        texto = f"{item.get('titulo') or ''} {item.get('descricao') or ''}"
+        if nota is not None and nota < 100:
+            return True
+        if nota is not None and nota >= 100:
+            return False
+        return bool(re.search(r"二手|拆机|自用|闲置|成色|微瑕|使用痕迹|轻微划痕", texto))
     if nota is None:
         return False
     return nota >= {"novo": 100, "99": 97, "95": 92}.get(cond, 0)
+
+
+def avaliar_vendedor(info):
+    """Calcula nota transparente (0-100) e selo de confiabilidade a partir de dados reais do vendedor."""
+    if not isinstance(info, dict) or not info:
+        return {"score": None, "nivel": "desconhecido", "rotulo": "Pouco histórico", "motivos": []}
+
+    sinais = 0
+    score = 40
+    motivos = []
+
+    if info.get("identidade_verificada"):
+        sinais += 1
+        score += 10
+        motivos.append("Identidade verificada (实人认证)")
+
+    zhima_nome = str(info.get("zhima_nivel") or "")
+    zhima_cod = str(info.get("zhima_codigo") or "").upper()
+    if zhima_nome or zhima_cod or info.get("zhima_auth"):
+        sinais += 1
+        if "excelente" in zhima_nome.lower() or "极好" in zhima_nome or zhima_cod == "A":
+            score += 15
+            motivos.append(f"Crédito Zhima excelente")
+        elif "ótimo" in zhima_nome.lower() or "优秀" in zhima_nome or zhima_cod == "B":
+            score += 10
+            motivos.append(f"Crédito Zhima ótimo")
+        elif "bom" in zhima_nome.lower() or "良好" in zhima_nome:
+            score += 6
+            motivos.append(f"Crédito Zhima bom")
+        else:
+            score += 4
+            motivos.append("Crédito Zhima verificado")
+
+    boas = info.get("av_boas")
+    ruins = info.get("av_ruins")
+    pct = info.get("avaliacao_pct")
+    if isinstance(pct, (int, float)) or isinstance(boas, int) or isinstance(ruins, int):
+        sinais += 1
+        b = int(boas) if isinstance(boas, int) else 0
+        r = int(ruins) if isinstance(ruins, int) else 0
+        total_av = b + r
+        if not isinstance(pct, (int, float)) and total_av > 0:
+            pct = round(100 * b / total_av)
+        if isinstance(pct, (int, float)):
+            if pct >= 98:
+                score += 15
+            elif pct >= 95:
+                score += 10
+            elif pct >= 90:
+                score += 4
+            elif pct < 80:
+                score -= 25
+            else:
+                score -= 15
+            detalhe = f" ({b} boas, {r} ruins)" if total_av else ""
+            prefix = "⚠ " if pct < 92 else ""
+            motivos.append(f"{prefix}{round(pct)}% positivo{detalhe}")
+        if r >= 10 or (total_av >= 5 and r / total_av > 0.10):
+            score -= 15
+            motivos.append(f"⚠ {r} avaliação(ões) negativa(s)")
+        elif r >= 3 and (total_av == 0 or r / total_av > 0.03):
+            score -= 8
+            motivos.append(f"⚠ {r} avaliação(ões) negativa(s)")
+        if b >= 50:
+            score += 8
+        elif b >= 20:
+            score += 5
+
+    vendidos = info.get("vendidos")
+    if isinstance(vendidos, int):
+        sinais += 1
+        if vendidos >= 200:
+            score += 12
+            motivos.append(f"{vendidos} vendidos (alto volume)")
+        elif vendidos >= 50:
+            score += 9
+            motivos.append(f"{vendidos} vendidos")
+        elif vendidos >= 10:
+            score += 5
+            motivos.append(f"{vendidos} vendidos")
+        elif vendidos >= 1:
+            score += 2
+            motivos.append(f"{vendidos} vendido(s)")
+        else:
+            score -= 5
+            motivos.append("⚠ Nenhuma venda registrada")
+
+    dias = info.get("dias_conta")
+    if isinstance(dias, int) and dias >= 0:
+        sinais += 1
+        if dias >= 1095:
+            score += 8
+            motivos.append(f"{dias / 365:.1f}".replace(".", ",") + " anos de conta")
+        elif dias >= 365:
+            score += 5
+            motivos.append(f"{dias / 365:.1f}".replace(".", ",") + " ano(s) de conta")
+        elif dias >= 180:
+            score += 2
+            motivos.append(f"{dias // 30} meses de conta")
+        elif dias < 90:
+            score -= 8
+            motivos.append(f"⚠ Conta recente ({dias} dias)")
+
+    resp = info.get("resposta")
+    if isinstance(resp, (int, float)):
+        sinais += 1
+        if resp >= 85:
+            score += 3
+        elif resp < 40:
+            score -= 3
+            motivos.append(f"⚠ Baixa taxa de resposta ({round(resp)}%)")
+
+    if sinais == 0:
+        return {"score": None, "nivel": "desconhecido", "rotulo": "Pouco histórico", "motivos": []}
+
+    score = max(0, min(100, int(round(score))))
+    if score >= 80:
+        nivel, rotulo = "muito_confiavel", "Muito confiável"
+    elif score >= 60:
+        nivel, rotulo = "confiavel", "Confiável"
+    elif score >= 40:
+        nivel, rotulo = "atencao", "Atenção"
+    else:
+        nivel, rotulo = "risco", "Risco / revisar"
+    return {"score": score, "nivel": nivel, "rotulo": rotulo, "motivos": motivos[:8]}
 
 
 # ---------------------------------------------------------------------------

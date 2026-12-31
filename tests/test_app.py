@@ -534,5 +534,232 @@ class Http(unittest.TestCase):
         self.assertEqual(self.get("/api/link")[0], 400)
 
 
+class BuscaMultilingueEAmpliacao(unittest.TestCase):
+    def setUp(self):
+        server.PAGE_CACHE.clear()
+        server.GOOFISH_HIT_CACHE.clear()
+        for alvo in (
+            mock.patch.object(server.compra, "cotacao", return_value=COTACAO),
+            mock.patch.object(server.gd, "hitnum", return_value=500),
+        ):
+            alvo.start()
+        self.addCleanup(mock.patch.stopall)
+
+    def test_dicionario_pt_en_e_marcas(self):
+        import translate as tr
+
+        self.assertEqual(tr.traduzir("teclado mecanico")[0], "机械键盘")
+        self.assertEqual(tr.traduzir("mechanical keyboard")[0], "机械键盘")
+        self.assertEqual(tr.traduzir("fone sem fio")[0], "蓝牙耳机")
+        self.assertEqual(tr.traduzir("wireless mouse")[0], "无线鼠标")
+        self.assertEqual(tr.traduzir("fujifilm x100v")[0], "富士 x100v")
+        self.assertFalse(tr.precisa_traducao_remota("fujifilm x100v", "富士 x100v"))
+        self.assertFalse(tr.precisa_traducao_remota("荣耀Magic9 Pro", "荣耀Magic9 Pro"))
+        self.assertTrue(tr.precisa_traducao_remota("cadeira confortavel", "椅子 confortavel"))
+        self.assertTrue(tr.parece_portugues("fone sem fio"))
+        self.assertFalse(tr.parece_portugues("无线耳机"))
+
+    def test_candidatos_ampliados_remoto_e_en(self):
+        import translate as tr
+
+        def fake_tr(txt, de, para):
+            if para == "zh-CN":
+                return "人体工学办公椅"
+            if para == "en":
+                return "ergonomic desk chair"
+            return txt
+
+        r = tr.candidatos_ampliados("cadeira confortavel", tradutor_fn=fake_tr, ampliar=True)
+        self.assertTrue(r["traducao_remota"])
+        self.assertEqual(r["cands"][0], "人体工学办公椅")
+        self.assertIn("ergonomic desk chair", r["cands"])
+        self.assertEqual(r["traducao_en"], "ergonomic desk chair")
+
+        # Se o tradutor falhar, cai no dicionario local sem erro
+        def falha(*_a, **_k):
+            raise RuntimeError("sem rede")
+
+        r2 = tr.candidatos_ampliados("cadeira confortavel", tradutor_fn=falha, ampliar=True)
+        self.assertFalse(r2["traducao_remota"])
+        self.assertTrue(r2["cands"])
+
+    def test_ampliar_busca_mescla_variacoes_e_usar_original(self):
+        def fake_hubbuy(_s, termo, pagina=1, **_k):
+            if "人体工学" in termo:
+                return [bruto("1110000000101", "人体工学椅 A", "500")]
+            if "ergonomic" in termo.lower():
+                return [bruto("1110000000102", "ergonomic chair B", "600")]
+            return [bruto("1110000000103", "cadeira C", "400")]
+
+        def fake_tr(_txt, de="auto", para="zh-CN", **_k):
+            return "人体工学椅" if para == "zh-CN" else "ergonomic chair"
+
+        with mock.patch.object(server.bg, "buscar_pagina", side_effect=fake_hubbuy), mock.patch.object(
+            server.autotr, "traduzir", side_effect=fake_tr
+        ):
+            obj, st = server.do_search({"q": ["cadeira confortavel"], "ampliar": ["1"], "limit": ["24"]})
+        self.assertEqual(st, 200, obj)
+        self.assertTrue(obj["traducao_remota"])
+        self.assertTrue(obj["usou_similares"])
+        self.assertGreaterEqual(len(obj["consultas_buscadas"]), 2)
+        self.assertIn("1110000000101", [i["id"] for i in obj["itens"]])
+        self.assertIn("1110000000102", [i["id"] for i in obj["itens"]])
+
+        # usar_original ignora traducao
+        server.PAGE_CACHE.clear()
+        with mock.patch.object(server.bg, "buscar_pagina", side_effect=fake_hubbuy) as bh:
+            obj2, st2 = server.do_search({"q": ["cadeira confortavel"], "usar_original": ["1"]})
+        self.assertEqual(st2, 200)
+        self.assertTrue(obj2["usar_original"])
+        self.assertIsNone(obj2["consulta_traduzida"])
+        self.assertEqual(bh.call_args[0][1], "cadeira confortavel")
+
+    def test_limit_maior_que_10_busca_paginas_extras_hubbuy(self):
+        paginas = []
+
+        def fake_hubbuy(_s, termo, pagina=1, **_k):
+            paginas.append(pagina)
+            base = (pagina - 1) * 10
+            return [bruto(f"111000000{base + i:04d}", f"iPhone 15 #{base + i}", "3000") for i in range(10)]
+
+        with mock.patch.object(server.bg, "buscar_pagina", side_effect=fake_hubbuy), mock.patch.object(
+            server, "_prefetch_pagina"
+        ):
+            obj, st = server.do_search({"q": ["iphone 15"], "limit": ["24"]})
+        self.assertEqual(st, 200)
+        self.assertEqual(sorted(set(paginas)), [1, 2, 3])
+        self.assertEqual(len(obj["itens"]), 24)
+        self.assertTrue(obj["has_more"])
+
+    def test_ram_ddr5_4800_32gb_variantes_e_condicao_usado(self):
+        import translate as tr
+
+        self.assertEqual(tr.traduzir("memoria ddr5 4800 32 gb")[0], "DDR5 4800 32G")
+        cands, _ = tr.candidatos("memoria ddr5 4800 32 gb")
+        self.assertEqual(cands[0], "DDR5 4800 32G")
+        self.assertIn("DDR5 4800 32GB", cands)
+        self.assertIn("DDR5 4800 16*2", cands)
+        self.assertIn("DDR5 4800 32G 拆机", cands)
+        self.assertIn("DDR5 4800 32G 全新", cands)
+
+        picked = server._candidatos_busca("memoria ddr5 4800 32 gb", cands[0], cands[1:], limite=5)
+        self.assertEqual(
+            picked,
+            ["DDR5 4800 32G", "DDR5 4800 32GB", "DDR5 4800 16*2", "DDR5 4800 32G 拆机", "DDR5 4800 32G 全新"],
+        )
+
+        self.assertTrue(compra.combina_condicao(compra.enriquecer({"titulo": "DDR5 4800 32G 拆机内存", "preco_cny": 1000}), "usado"))
+        self.assertTrue(compra.combina_condicao(compra.enriquecer({"titulo": "DDR5 4800 32G 95新", "preco_cny": 1000}), "usado"))
+        self.assertFalse(compra.combina_condicao(compra.enriquecer({"titulo": "DDR5 4800 32G 全新未拆", "preco_cny": 1500}), "usado"))
+
+    def test_buscar_pagina_data_none_retorna_vazio(self):
+        import buscar_goofish as bg
+
+        resp = mock.Mock()
+        resp.json.return_value = {"code": 0, "msg": "OK", "data": None}
+        sess = mock.Mock()
+        sess.post.return_value = resp
+        self.assertEqual(bg.buscar_pagina(sess, "teste", tentativas=1, silencioso=True), [])
+
+    def test_reputacao_vendedor_e_endpoint_sellers(self):
+        conf_alta = compra.avaliar_vendedor({
+            "identidade_verificada": True,
+            "zhima_auth": True,
+            "zhima_nivel": "Crédito excelente",
+            "zhima_codigo": "A",
+            "avaliacao_pct": 100,
+            "av_boas": 94,
+            "av_ruins": 0,
+            "vendidos": 391,
+            "dias_conta": 1960,
+            "resposta": 95,
+        })
+        self.assertEqual(conf_alta["nivel"], "muito_confiavel")
+        self.assertGreaterEqual(conf_alta["score"], 90)
+
+        conf_risco = compra.avaliar_vendedor({
+            "avaliacao_pct": 65,
+            "av_boas": 13,
+            "av_ruins": 7,
+            "vendidos": 0,
+            "dias_conta": 20,
+            "resposta": 20,
+        })
+        self.assertEqual(conf_risco["nivel"], "risco")
+        self.assertEqual(compra.avaliar_vendedor({})["nivel"], "desconhecido")
+
+        fake = {
+            "itemDO": {"title": "DDR5 4800 32G", "soldPrice": "1200", "imageInfos": [{"url": "https://img.alicdn.com/a.jpg"}]},
+            "sellerDO": {
+                "sellerId": "456", "nick": "Loja RAM", "city": "许昌",
+                "userRegDay": 1960, "hasSoldNumInteger": 391, "itemCount": 549,
+                "newGoodRatioRate": "100%",
+                "remarkDO": {"sellerGoodRemarkCnt": 94, "sellerBadRemarkCnt": 0, "sellerDefaultRemarkCnt": 161},
+                "zhimaAuth": True, "zhimaLevelInfo": {"levelCode": "A", "levelName": "信用极好"},
+                "idleFishCreditTag": {"trackParams": {"sellerLevel": "5"}},
+                "replyRatio24h": "53%", "replyInterval": "3小时", "lastVisitTime": "10小时前来过",
+                "identityTags": [{"text": "实人认证已通过"}],
+                "yxpPro": False,
+            },
+        }
+        gd._AWESOME_BLOCK_UNTIL = 0.0
+        try:
+            with mock.patch.object(gd, "_api_data", return_value=fake):
+                det = gd.detail_public("1108827327693")
+        finally:
+            gd._AWESOME_BLOCK_UNTIL = 0.0
+        vi = det["vendedor_info"]
+        self.assertEqual(vi["vendidos"], 391)
+        self.assertEqual(vi["avaliacao_pct"], 100)
+        self.assertEqual(vi["av_boas"], 94)
+        self.assertEqual(vi["av_ruins"], 0)
+        self.assertEqual(vi["resposta"], 53)
+        self.assertEqual(vi["nivel_vendedor"], 5)
+        self.assertTrue(vi["identidade_verificada"])
+        self.assertEqual(vi["zhima_nivel"], "Crédito excelente")
+        self.assertEqual(vi["confiabilidade"]["nivel"], "muito_confiavel")
+
+        server.ITEM_DETAIL_CACHE.pop("1108827327693", None)
+        with mock.patch.object(server.gd, "detail_public", autospec=True, return_value=det) as dp:
+            obj1, st1 = server.do_sellers({"ids": ["1108827327693"]})
+            obj2, st2 = server.do_sellers({"ids": ["1108827327693"]})
+        self.assertEqual((st1, st2), (200, 200))
+        self.assertEqual(dp.call_count, 1)  # 2a chamada veio do cache
+        self.assertEqual(obj1["vendedores"]["1108827327693"]["vendedor_info"]["vendidos"], 391)
+        self.assertEqual(obj2["vendedores"]["1108827327693"]["vendedor_info"]["confiabilidade"]["nivel"], "muito_confiavel")
+        self.assertEqual(server.do_sellers({"ids": "invalido"})[1], 400)
+
+    def test_suggest_traduz_pt_en(self):
+        def fake_sug(termo):
+            if termo == "蓝牙耳机":
+                return [{"text": "蓝牙耳机 降噪"}]
+            return [{"text": "fone bluetooth sony"}]
+
+        with mock.patch.object(server.gd, "suggest", side_effect=fake_sug):
+            obj, st = server.do_suggest({"q": ["fone bluetooth"]})
+        self.assertEqual(st, 200)
+        self.assertEqual(obj["consulta_traduzida"], "蓝牙耳机")
+        self.assertEqual(obj["sugestoes"][0], {"text": "蓝牙耳机", "origem": "traducao"})
+        self.assertIn("蓝牙耳机 降噪", [s["text"] for s in obj["sugestoes"]])
+
+    def test_auto_tradutor_fallback_preserva_item_individual(self):
+        import auto_tradutor
+
+        old_file = auto_tradutor.CACHE_FILE
+        tmp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tr_fb_teste.json")
+        auto_tradutor.CACHE_FILE = __import__("pathlib").Path(tmp)
+        auto_tradutor._CACHE = None
+        auto_tradutor._DIRTY = False
+        try:
+            with mock.patch.object(auto_tradutor, "_traduzir_lote_rede", return_value=["", ""]):
+                res = auto_tradutor.traduzir_lote(["primeiro", "segundo"], "pt", "zh-CN")
+            self.assertEqual(res, ["primeiro", "segundo"])
+        finally:
+            auto_tradutor.CACHE_FILE.unlink(missing_ok=True)
+            auto_tradutor.CACHE_FILE = old_file
+            auto_tradutor._CACHE = None
+            auto_tradutor._DIRTY = False
+
+
 if __name__ == "__main__":
     unittest.main()

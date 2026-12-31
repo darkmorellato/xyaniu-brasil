@@ -18,7 +18,7 @@
   const HIST_KEY = "goofish_br_price_hist_v1";
   const WATCH_CFG_KEY = "goofish_br_watch_cfg_v1";
   const SEEN_KEY = "goofish_br_alert_seen_v1";
-  const PAGE_SIZES = [12, 24, 36, 48];
+  const PAGE_SIZES = [12, 24, 36, 48, 60];
 
   const HOT = ["iPhone 15", "iPad", "MacBook Air", "索尼相机", "Switch OLED", "RTX 3060", "daigou"];
   const CATEGORIES = [
@@ -58,6 +58,7 @@
   const DEFAULT_FILTERS = () => ({
     sort: "relevance", published: 0, min: "", max: "", cond: "", global: false,
     quick: [], ocultar_iscas: true, sem_alertas: false, similares: false, so_daigou: false, capacidade: "",
+    usar_original: false,
   });
 
   const state = {
@@ -83,6 +84,8 @@
   let compareCurrent = [];
   let medianPrice = 0;
   let pendingVariant = null;
+  let trustedOnly = false;
+  let sellerCheckSeq = 0;
 
   const els = {
     q: $("#q"), suggest: $("#suggest"), hot: $("#hot-words"), home: $("#home"),
@@ -409,6 +412,145 @@
       : `<div class="ph">🐟</div>`;
   }
 
+  function trustSummary(it) {
+    const info = it && it.vendedor_info;
+    if (!info || typeof info !== "object") return null;
+    const cf = info.confiabilidade || null;
+    return { info, cf };
+  }
+
+  function sellerTrustPillHtml(it) {
+    const ts = trustSummary(it);
+    if (!ts || !ts.cf || ts.cf.score == null) return "";
+    const { info, cf } = ts;
+    const bits = [`${cf.score}`];
+    if (info.vendidos != null) bits.push(`${info.vendidos} vend.`);
+    if (info.avaliacao_pct != null) bits.push(`${info.avaliacao_pct}%+`);
+    if (info.av_ruins) bits.push(`${info.av_ruins} ruim`);
+    const tip = [cf.rotulo + ` (${cf.score}/100)`, ...(cf.motivos || [])].join(" · ");
+    return `<span class="trust-pill trust-${esc(cf.nivel || "desconhecido")}" title="${esc(tip)}">🛡 ${esc(bits.join(" · "))}</span>`;
+  }
+
+  function sellerTrustBoxHtml(it) {
+    const ts = trustSummary(it);
+    if (!ts || !ts.info || !Object.keys(ts.info).length) return "";
+    const { info, cf } = ts;
+    const nivel = (cf && cf.nivel) || "desconhecido";
+    const score = cf && cf.score != null ? cf.score : null;
+    const rotulo = (cf && cf.rotulo) || "Pouco histórico";
+    const stats = [];
+    if (info.vendidos != null) stats.push(`<b>${esc(info.vendidos)}</b> vendidos`);
+    if (info.total_itens != null) stats.push(`<b>${esc(info.total_itens)}</b> anúncios`);
+    if (info.avaliacao_pct != null) {
+      const det = info.av_boas != null || info.av_ruins != null ? ` (${info.av_boas ?? 0} boas, ${info.av_ruins ?? 0} ruins)` : "";
+      stats.push(`<b>${esc(info.avaliacao_pct)}%</b> positivo${esc(det)}`);
+    }
+    if (info.dias_conta != null) {
+      stats.push(info.dias_conta >= 365 ? `<b>${(info.dias_conta / 365).toFixed(1).replace(".", ",")}</b> anos` : `<b>${esc(info.dias_conta)}</b> dias`);
+    }
+    if (info.resposta) stats.push(`resp. 24h: <b>${esc(info.resposta)}%</b>${info.tempo_resposta ? ` (~${esc(info.tempo_resposta)})` : ""}`);
+    if (info.ultima_visita) stats.push(esc(info.ultima_visita));
+    if (info.zhima_nivel) stats.push(esc(info.zhima_nivel));
+    if (info.nivel_vendedor) stats.push(`nível ${esc(info.nivel_vendedor)}`);
+    const chips = [];
+    if (info.identidade_verificada) chips.push(`<span class="tag tag-good">✓ Identidade verificada</span>`);
+    if (info.zhima_auth) chips.push(`<span class="tag tag-good">Zhima verificado</span>`);
+    if (info.loja_pro) chips.push(`<span class="tag tag-good">Loja Pro</span>`);
+    for (const t of info.tags || []) {
+      if (!t.includes("实人认证")) chips.push(`<span class="tag tag-good">${esc(t)}</span>`);
+    }
+    const motivos = cf && Array.isArray(cf.motivos) && cf.motivos.length
+      ? `<ul class="seller-trust-reasons">${cf.motivos.map((m) => `<li>${esc(m)}</li>`).join("")}</ul>`
+      : "";
+    return `<div class="seller-trust-box">
+      <div class="seller-trust-head">
+        <b>🛡 Reputação do vendedor</b>
+        <span class="trust-pill trust-${esc(nivel)}">${esc(rotulo)}${score != null ? ` · ${score}/100` : ""}</span>
+      </div>
+      ${score != null ? `<div class="trust-bar trust-bar-${esc(nivel)}"><i style="width:${score}%"></i></div>` : ""}
+      ${stats.length ? `<div class="seller-trust-stats">${stats.map((s) => `<span>${s}</span>`).join("")}</div>` : ""}
+      ${chips.length ? `<div class="tags">${chips.join("")}</div>` : ""}
+      ${motivos}
+      ${info.assinatura || info.resumo ? `<p class="hint">${esc(info.assinatura || info.resumo)}</p>` : ""}
+    </div>`;
+  }
+
+  function applyTrustedFilter() {
+    $$("#grid .card").forEach((card) => {
+      if (!trustedOnly) {
+        card.classList.remove("seller-hidden");
+        return;
+      }
+      const it = pool.get(String(card.dataset.id));
+      const score = it && it.vendedor_info && it.vendedor_info.confiabilidade ? it.vendedor_info.confiabilidade.score : null;
+      // se ainda nao checou o vendedor, mantem visivel ate carregar
+      card.classList.toggle("seller-hidden", score != null && score < 60);
+    });
+  }
+
+  function updateCardSellerUI(id) {
+    const it = pool.get(String(id));
+    if (!it) return;
+    $$(`.card[data-id="${CSS.escape(String(id))}"]`).forEach((card) => {
+      const slot = $(".seller-meta-row", card);
+      if (slot) slot.innerHTML = sellerTrustPillHtml(it);
+      const nameEl = $(".seller .name", card);
+      if (nameEl && it.loja) nameEl.textContent = it.loja + (it.cidade ? " · " + it.cidade : "");
+    });
+    applyTrustedFilter();
+  }
+
+  async function checkSellersBatch(ids, opts = {}) {
+    const clean = [...new Set((ids || []).map((x) => String(x || "")).filter(Boolean))];
+    const missing = clean.filter((id) => {
+      const it = pool.get(id);
+      return !(it && it.vendedor_info && it.vendedor_info.confiabilidade);
+    });
+    if (!missing.length) {
+      if (opts.manual) toast("Todos os vendedores desta página já foram verificados.");
+      return;
+    }
+    const seq = opts.seq != null ? opts.seq : ++sellerCheckSeq;
+    const btn = $("#check-sellers-btn");
+    if (btn && opts.manual) {
+      btn.disabled = true;
+      btn.textContent = `🛡 Verificando (${missing.length})…`;
+    }
+    let okCount = 0;
+    try {
+      for (let i = 0; i < missing.length; i += 12) {
+        if (seq !== sellerCheckSeq) return;
+        const slice = missing.slice(i, i + 12);
+        const resp = await fetch("/api/sellers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: slice }),
+        });
+        if (!resp.ok) break;
+        const data = await resp.json();
+        if (seq !== sellerCheckSeq) return;
+        for (const [oid, sdata] of Object.entries(data.vendedores || {})) {
+          const cur = pool.get(String(oid)) || { id: String(oid) };
+          const merged = { ...cur };
+          for (const [k, v] of Object.entries(sdata || {})) {
+            if (v !== "" && v != null && !(typeof v === "object" && !Object.keys(v).length)) merged[k] = v;
+          }
+          pool.set(String(oid), merged);
+          updateCardSellerUI(oid);
+          okCount++;
+        }
+      }
+      if (opts.manual) toast(okCount ? `${okCount} vendedor(es) verificado(s)!` : "Não foi possível obter reputação agora (limite do Goofish).");
+    } catch {
+      if (opts.manual) toast("Erro ao verificar vendedores.");
+    } finally {
+      if (btn && opts.manual) {
+        btn.disabled = false;
+        btn.textContent = "🛡 Checar vendedores";
+      }
+    }
+  }
+
   function cardHtml(it) {
     const seller = it.loja || "Vendedor";
     const avatar = it.avatar_vendedor
@@ -441,6 +583,7 @@
             ${dealPct ? `<span class="deal-badge">▼ ${dealPct}%</span>` : ""}
           </div>
           <div class="seller">${avatar}<span class="name">${esc(seller)}${it.cidade ? " · " + esc(it.cidade) : ""}</span></div>
+          <div class="seller-meta-row">${sellerTrustPillHtml(it)}</div>
         </div>
       </article>`;
   }
@@ -476,6 +619,7 @@
     if (!f.ocultar_iscas) p.set("ocultar_iscas", "0");
     if (f.sem_alertas) p.set("sem_alertas", "1");
     if (f.similares) p.set("similares", "1");
+    if (f.usar_original) p.set("usar_original", "1");
     if (f.so_daigou) p.set("so_daigou", "1");
     return `${location.pathname}?${p}`;
   }
@@ -494,6 +638,7 @@
     f.ocultar_iscas = p.get("ocultar_iscas") !== "0";
     f.sem_alertas = p.get("sem_alertas") === "1";
     f.similares = p.get("similares") === "1";
+    f.usar_original = p.get("usar_original") === "1";
     f.so_daigou = p.get("so_daigou") === "1";
     const lim = Number(p.get("limite"));
     if (PAGE_SIZES.includes(lim)) state.pageSize = lim;
@@ -526,6 +671,7 @@
     addRecent(q);
     state.view = "search";
     state.query = q;
+    state.filters.usar_original = false;
     if (patch) Object.assign(state.filters, patch);
     history.pushState(null, "", urlFor());
     closeModal();
@@ -613,6 +759,11 @@
     const toggle = $("#global-toggle");
     toggle.classList.toggle("active", f.global);
     toggle.setAttribute("aria-pressed", String(f.global));
+    const expandToggle = $("#expand-toggle");
+    if (expandToggle) {
+      expandToggle.classList.toggle("active", f.similares);
+      expandToggle.setAttribute("aria-pressed", String(f.similares));
+    }
     $$("[data-sort]").forEach((b) => b.classList.toggle("active", b.dataset.sort === f.sort));
     $$("[data-cond]").forEach((b) => b.classList.toggle("active", b.dataset.cond === f.cond));
     $$("[data-published]").forEach((b) => b.classList.toggle("active", Number(b.dataset.published) === f.published));
@@ -623,7 +774,7 @@
       general: [!!chosen, chosen ? chosen.textContent : "Relevância"],
       price: [f.sort === "price" || f.sort === "-price" || f.sort === "deal", f.sort === "price" ? "Menor preço" : f.sort === "-price" ? "Maior preço" : f.sort === "deal" ? "⚡ Oportunidades" : "Preço"],
       published: [!!f.published, f.published ? `Até ${f.published} dias` : "Publicação"],
-      cond: [!!f.cond, f.cond === "novo" ? "Novo" : f.cond ? `${f.cond}新+` : "Estado"],
+      cond: [!!f.cond, f.cond === "novo" ? "Novo" : f.cond === "usado" ? "Usado / retirada" : f.cond ? `${f.cond}新+` : "Estado"],
       cap: [!!f.capacidade, f.capacidade || "Capacidade"],
     };
     for (const [name, [active, label]] of Object.entries(labels)) {
@@ -688,6 +839,7 @@
       publicado: f.published, quick: f.quick.join(","), min: f.min, max: f.max,
       global: f.global ? "1" : "0", ocultar_iscas: f.ocultar_iscas ? "1" : "0",
       sem_alertas: f.sem_alertas ? "1" : "0", similares: f.similares ? "1" : "0",
+      usar_original: f.usar_original ? "1" : "0",
       so_daigou: f.so_daigou ? "1" : "0",
       capacidade: f.capacidade || "",
     };
@@ -716,6 +868,12 @@
     renderSummary(data, state.items.length, reset);
     renderPagination();
     translateCards();
+    applyTrustedFilter();
+    const mySellerSeq = ++sellerCheckSeq;
+    const topIds = state.items.slice(0, 8).map((x) => x.id);
+    setTimeout(() => {
+      if (mySellerSeq === sellerCheckSeq && state.view === "search") checkSellersBatch(topIds, { seq: mySellerSeq });
+    }, 350);
     if (data.goofish_total == null) {
       const termoHit = data.consulta_usada || state.query;
       api("/api/hitnum", { q: termoHit })
@@ -794,12 +952,34 @@
     const total = Number(data.goofish_total || 0); // o site para de contar em 800 mil
     if (total) meta.push(`${total.toLocaleString("pt-BR")}${total >= 800000 ? "+" : ""} no Xianyu`);
     meta.push(data.fonte === "goofish" ? "fonte: Goofish direto" : "fonte: Hubbuy");
-    if (data.consulta_traduzida) meta.push(`buscado em chinês: ${data.consulta_usada}`);
+    if (data.consulta_traduzida) {
+      const modo = data.traducao_remota ? "traduzido" : "em chinês";
+      meta.push(`${modo}: ${data.consulta_traduzida}`);
+    } else if (data.usar_original) {
+      meta.push("termo original sem tradução");
+    }
     els.meta.textContent = meta.join(" · ");
 
     const notes = [];
+    const actions = [];
     const hidden = data.ocultados || {};
-    if (data.usou_similares) notes.push("Inclui resultados de variações do termo.");
+    const buscadas = Array.isArray(data.consultas_buscadas) ? data.consultas_buscadas.filter(Boolean) : [];
+    if (buscadas.length > 1) {
+      notes.push(`Busca ampliada em: ${buscadas.join(" · ")}.`);
+    } else if (data.usou_similares) {
+      notes.push("Inclui resultados de variações do termo.");
+    }
+    if (data.traducao_en && !buscadas.includes(data.traducao_en)) {
+      notes.push(`Variante em inglês: ${data.traducao_en}.`);
+    }
+    if (data.consulta_traduzida && !state.filters.usar_original) {
+      actions.push(`<button type="button" data-search-original>Buscar termo original</button>`);
+    } else if (state.filters.usar_original) {
+      actions.push(`<button type="button" data-search-translated>Voltar a traduzir (PT/EN→中文)</button>`);
+    }
+    if (!state.filters.similares && state.items.length < 12) {
+      actions.push(`<button type="button" data-expand-search>Ampliar busca (PT/EN/中文)</button>`);
+    }
     if (data.filtro_global) notes.push("Somente versões internacionais / Hong Kong, conforme o texto do anúncio. Confirme o modelo antes de pagar.");
     if (hidden.iscas) notes.push(`${hidden.iscas} isca(s) ou aluguel(is) ocultado(s).`);
     if (hidden.capacidade) notes.push(`${hidden.capacidade} anúncio(s) sem a versão ${state.filters.capacidade}`);
@@ -809,17 +989,22 @@
 
     if (!state.items.length) {
       const total = Object.values(hidden).reduce((a, b) => a + b, 0);
+      const hitNum = Number(data.goofish_total || 0);
+      const hubbuyAviso = !total && hitNum > 0 && data.fonte === "hubbuy"
+        ? `<p>O Xianyu mostra <b>${hitNum.toLocaleString("pt-BR")}</b> anúncios, mas o Hubbuy devolveu vazio agora (costuma ser oscilação/limite temporário — tente de novo em alguns segundos ou configure o login direto no Xianyu).</p>`
+        : "";
       setStatus(
         `<p><b>Nenhum anúncio nesta página para “${esc(state.query)}”.</b></p>` +
+          hubbuyAviso +
           (state.page > 1
             ? `<p><button type="button" data-page="1">Voltar para a página 1</button></p>`
             : total
               ? `<p>${total} anúncio(s) ficaram fora pelos filtros. <button type="button" data-clear>Limpar filtros</button></p>`
-              : `<p>Tente menos palavras, o nome em chinês ou marque “Buscar variações”.</p>`),
+              : `<p>Tente menos palavras${!state.filters.similares ? `, <button type="button" data-expand-search>Ampliar busca (PT/EN/中文)</button>` : ""}${data.consulta_traduzida ? ` ou <button type="button" data-search-original>Buscar termo original</button>` : ""}.</p>`),
         "empty"
       );
     } else {
-      setStatus(notes.map(esc).join(" "));
+      setStatus([notes.map(esc).join(" "), actions.join(" · ")].filter(Boolean).join(" "));
     }
   }
 
@@ -859,7 +1044,7 @@
       try {
         const data = await api("/api/suggest", { q });
         if (my !== suggestReq || document.activeElement !== els.q) return;
-        const extra = (data.sugestoes || []).map((s) => [s.text, "Goofish"]);
+        const extra = (data.sugestoes || []).map((s) => [s.text, s.origem === "traducao" ? "tradução PT/EN→中文" : "Goofish"]);
         showSuggest([...recent.slice(0, 3).map((t) => [t, "recente"]), ...extra].slice(0, 8));
       } catch {}
     }, 350);
@@ -1221,34 +1406,23 @@
   }
 
   function renderSellerInfo(it) {
+    const trustBox = $("#seller-trust-slot");
+    if (trustBox) trustBox.innerHTML = sellerTrustBoxHtml(it);
     const box = $("#seller-section");
     if (!box) return;
     const itens = Array.isArray(it.vendedor_itens) ? it.vendedor_itens : [];
-    const info = it.vendedor_info && typeof it.vendedor_info === "object" ? it.vendedor_info : {};
-    if (!itens.length && !Object.keys(info).length) {
+    if (!itens.length) {
       box.hidden = true;
       return;
     }
     box.hidden = false;
     const infoBox = $("#seller-info");
-    if (infoBox) {
-      const chips = [];
-      if (info.total_itens) chips.push(`<span class="tag">${esc(info.total_itens)} anúncios</span>`);
-      if (info.vendidos) chips.push(`<span class="tag">${esc(info.vendidos)} vendidos</span>`);
-      if (info.resposta) chips.push(`<span class="tag tag-good">${esc(info.resposta)}% resposta em 24h</span>`);
-      for (const t of info.tags || []) chips.push(`<span class="tag tag-good">${esc(t)}</span>`);
-      infoBox.innerHTML =
-        (it.assinatura || info.assinatura || info.resumo
-          ? `<p class="hint">${esc(info.assinatura || it.assinatura || info.resumo)}</p>`
-          : "") + `<div class="tags">${chips.join("")}</div>`;
-    }
-    if (itens.length) {
-      remember(itens);
-      const row = $("#seller-items");
-      if (row) {
-        row.innerHTML = itens.map(cardHtml).join("");
-        translateCards(row);
-      }
+    if (infoBox) infoBox.innerHTML = "";
+    remember(itens);
+    const row = $("#seller-items");
+    if (row) {
+      row.innerHTML = itens.map(cardHtml).join("");
+      translateCards(row);
     }
   }
 
@@ -1426,6 +1600,7 @@ ${url}`, "Link do anúncio copiado!");
             </div>
           </div>
           <div class="seller"><span class="avatar">${esc((it.loja || "?").slice(0, 1).toUpperCase())}</span><span class="name">${esc(it.loja || "Vendedor não informado")}${it.cidade ? " · " + esc(it.cidade) : ""}</span></div>
+          <div id="seller-trust-slot">${sellerTrustBoxHtml(it)}</div>
           <div class="item-desc">${esc(title)}</div>
           <div class="item-desc-pt" id="item-desc-pt" hidden></div>
           <div class="tags">${tagsHtml({ condicao: it.condicao, destaques: it.destaques }, 10)}${it.frete_gratis ? `<span class="tag tag-good">Frete grátis na China</span>` : ""}</div>
@@ -1662,6 +1837,16 @@ ${url}`, "Link do anúncio copiado!");
         <div class="tags">${linhas}</div>
         <div class="cmp-row"><span>Selos:</span> ${esc(selos)}</div>
         <div class="cmp-row"><span>Vendedor:</span> ${esc(it.loja || "—")}${it.cidade ? " · " + esc(it.cidade) : ""}</div>
+        <div class="cmp-row"><span>Reputação:</span> ${(() => {
+          const ts = trustSummary(it);
+          if (!ts || !ts.cf || ts.cf.score == null) return "—";
+          const { info, cf } = ts;
+          const parts = [`${cf.score}/100 (${cf.rotulo})`];
+          if (info.vendidos != null) parts.push(`${info.vendidos} vend.`);
+          if (info.avaliacao_pct != null) parts.push(`${info.avaliacao_pct}% pos.`);
+          if (info.av_ruins) parts.push(`${info.av_ruins} ruins`);
+          return `<span class="trust-pill trust-${esc(cf.nivel)}">${esc(parts.join(" · "))}</span>`;
+        })()}</div>
         <div class="cmp-row"><span>Alertas:</span> ${esc(alertas)}</div>
         <div class="copy-row">
           <a class="btn btn-yellow btn-sm" href="${esc(cssbuyUrl(it.id))}" target="_blank" rel="noopener">CSSBuy ↗</a>
@@ -1691,12 +1876,17 @@ ${url}`, "Link do anúncio copiado!");
       if (/^[=+\-@\t]/.test(x)) x = "'" + x;
       return `"${x.replace(/"/g, '""')}"`;
     };
-    const rows = [["codigo", "titulo", "preco_base_cny", "versoes", "condicao", "selos", "vendedor", "cidade", "alertas", "goofish", "cssbuy"]];
+    const rows = [["codigo", "titulo", "preco_base_cny", "versoes", "condicao", "selos", "vendedor", "reputacao_score", "vendidos", "avaliacao_pct", "cidade", "alertas", "goofish", "cssbuy"]];
     for (const it of compareCurrent) {
       const vers = (it.versoes || []).map((v) => `${v.rotulo}${v.preco != null ? "=" + v.preco : ""}`).join(" | ");
+      const vinfo = it.vendedor_info || {};
       rows.push([
         it.id, cleanTitle(it.titulo || ""), it.preco_cny, vers, it.condicao || "",
-        (it.destaques || []).join(" | "), it.loja || "", it.cidade || "",
+        (it.destaques || []).join(" | "), it.loja || "",
+        vinfo.confiabilidade && vinfo.confiabilidade.score != null ? vinfo.confiabilidade.score : "",
+        vinfo.vendidos != null ? vinfo.vendidos : "",
+        vinfo.avaliacao_pct != null ? vinfo.avaliacao_pct : "",
+        it.cidade || "",
         (it.alertas || []).map((a) => a.texto).join(" | "),
         goofishUrl(it.id), cssbuyUrl(it.id),
       ]);
@@ -2269,6 +2459,11 @@ ${url}`, "Link do anúncio copiado!");
     const pub = t.closest("[data-published]");
     if (pub) return changeFilters({ published: Number(pub.dataset.published) });
     if (t.closest("#global-toggle")) return changeFilters({ global: !state.filters.global });
+    if (t.closest("#check-sellers-btn")) return checkSellersBatch(state.items.map((x) => x.id), { manual: true });
+    if (t.closest("#expand-toggle")) return changeFilters({ similares: !state.filters.similares });
+    if (t.closest("[data-expand-search]")) return changeFilters({ similares: true });
+    if (t.closest("[data-search-original]")) return changeFilters({ usar_original: true });
+    if (t.closest("[data-search-translated]")) return changeFilters({ usar_original: false });
     if (t.closest("#load-more")) {
       state.page += 1;
       return search(false);
@@ -2340,6 +2535,12 @@ ${url}`, "Link do anúncio copiado!");
         history.replaceState(null, "", urlFor());
         search(true);
       } else loadTab(state.tab);
+      return;
+    }
+    if (t.id === "trusted-only") {
+      trustedOnly = !!t.checked;
+      applyTrustedFilter();
+      if (trustedOnly) checkSellersBatch(state.items.map((x) => x.id), { manual: true });
       return;
     }
     if (t.id === "auto-translate") {

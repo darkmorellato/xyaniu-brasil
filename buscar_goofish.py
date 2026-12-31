@@ -69,7 +69,57 @@ BRAND_ALIASES = {
     "oppo": ["OPPO", "oppo"],
     "vivo": ["vivo", "VIVO"],
     "realme": ["真我", "realme"],
+    "meizu": ["魅族", "Meizu"],
     "google": ["谷歌", "Google", "Pixel"],
+    "fujifilm": ["富士", "Fujifilm", "Fuji"],
+    "fuji": ["富士", "Fujifilm", "Fuji"],
+    "leica": ["徕卡", "Leica"],
+    "ricoh": ["理光", "Ricoh"],
+    "olympus": ["奥林巴斯", "Olympus"],
+    "panasonic": ["松下", "Panasonic", "Lumix"],
+    "lumix": ["松下", "Lumix", "Panasonic"],
+    "sigma": ["适马", "Sigma"],
+    "tamron": ["腾龙", "Tamron"],
+    "gopro": ["GoPro", "gopro"],
+    "insta360": ["影石", "Insta360"],
+    "garmin": ["佳明", "Garmin"],
+    "bose": ["博士", "Bose"],
+    "sennheiser": ["森海塞尔", "Sennheiser"],
+    "marshall": ["马歇尔", "Marshall"],
+    "shure": ["舒尔", "Shure"],
+    "logitech": ["罗技", "Logitech"],
+    "razer": ["雷蛇", "Razer"],
+    "anker": ["安克", "Anker"],
+    "ugreen": ["绿联", "Ugreen"],
+    "baseus": ["倍思", "Baseus"],
+    "dyson": ["戴森", "Dyson"],
+    "roborock": ["石头", "Roborock"],
+    "dreame": ["追觅", "Dreame"],
+    "bambulab": ["拓竹", "Bambu Lab", "Bambu"],
+    "bambu": ["拓竹", "Bambu Lab", "Bambu"],
+    "nintendo": ["任天堂", "Nintendo"],
+    "playstation": ["索尼", "PlayStation", "PS5"],
+    "dell": ["戴尔", "Dell"],
+    "hp": ["惠普", "HP"],
+    "acer": ["宏碁", "Acer"],
+    "alienware": ["外星人", "Alienware"],
+    "nvidia": ["英伟达", "NVIDIA"],
+    "intel": ["英特尔", "Intel"],
+    "corsair": ["海盗船", "Corsair"],
+    "steelseries": ["赛睿", "SteelSeries"],
+    "seiko": ["精工", "Seiko"],
+    "casio": ["卡西欧", "Casio"],
+    "citizen": ["西铁城", "Citizen"],
+    "rolex": ["劳力士", "Rolex"],
+    "omega": ["欧米茄", "Omega"],
+    "tissot": ["天梭", "Tissot"],
+    "asics": ["亚瑟士", "ASICS"],
+    "salomon": ["萨洛蒙", "Salomon"],
+    "arcteryx": ["始祖鸟", "Arcteryx"],
+    "patagonia": ["巴塔哥尼亚", "Patagonia"],
+    "bandai": ["万代", "Bandai"],
+    "pokemon": ["宝可梦", "Pokemon"],
+    "lego": ["乐高", "LEGO"],
 }
 
 CODE_RE = re.compile(r"^[A-Za-z]{1,6}-(?=[A-Za-z0-9]*\d)[A-Za-z0-9]+$")  # ex.: WKL-N59
@@ -112,6 +162,8 @@ def buscar_pagina(sessao, termo, pagina=1, canal=7, tentativas=5, timeout=70, si
                     return dados["data"].get("list") or []
                 if isinstance(dados.get("data"), list):
                     return dados["data"]
+                if dados.get("data") in (None, ""):
+                    return []
             ultimo_erro = f"codigo {dados.get('code')}: {dados.get('msg')}"
         except (requests.Timeout, requests.ConnectionError) as e:
             ultimo_erro = f"tempo esgotado/conexao ({e.__class__.__name__})"
@@ -241,6 +293,28 @@ def gerar_variantes(termo, max_variantes=6):
     add(" ".join(core_tokens + storage_tokens))
     # 8) termo original (util quando o codigo de modelo aparece nos titulos)
     add(termo.strip())
+
+    # Hardware/RAM: "ddr5 4800 32 gb" -> DDR5 4800 32G, 32GB, 16*2, novos/usados/retirada
+    m_ddr = re.search(r"\b(ddr[345])\b", t, re.I)
+    if m_ddr:
+        gen = m_ddr.group(1).upper()
+        m_freq = re.search(r"\b(\d{4})\s*(?:mhz|mt/s|mts)?\b", t, re.I)
+        freq = m_freq.group(1) if m_freq else ""
+        m_cap = re.search(r"\b(\d{1,3})\s*(?:gb|g)\b", t, re.I)
+        cap_n = int(m_cap.group(1)) if m_cap else 0
+        base_ram = " ".join(x for x in (gen, freq) if x)
+        ram_cands = []
+        if cap_n:
+            ram_cands += [f"{base_ram} {cap_n}G", f"{base_ram} {cap_n}GB"]
+            if cap_n in (16, 32, 64):
+                ram_cands.append(f"{base_ram} {cap_n // 2}*2")
+            ram_cands += [f"{base_ram} {cap_n}G 拆机", f"{base_ram} {cap_n}G 全新"]
+        else:
+            ram_cands += [base_ram, f"{base_ram} 拆机", f"{base_ram} 全新"]
+        ram_cands.extend(cands)
+        cands = []
+        for x in ram_cands:
+            add(x)
 
     return cands[:max_variantes]
 

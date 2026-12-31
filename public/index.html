@@ -17,7 +17,7 @@
 
       <div class="search-container">
         <form id="search-form" class="search-input" role="search" autocomplete="off">
-          <input id="q" type="text" placeholder="Busque ou cole um link / código do anúncio" aria-label="Buscar ou colar link" />
+          <input id="q" type="text" placeholder="Busque em português, inglês ou chinês (ou cole link/código)" aria-label="Buscar em português, inglês ou chinês ou colar link" />
           <button type="button" id="img-search-btn" class="img-search-btn" title="Buscar por imagem" aria-label="Buscar por imagem">📷</button>
           <button type="submit" class="search-btn">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
@@ -132,19 +132,25 @@
           <div class="dropdown" data-dropdown="cond">
             <button type="button" class="filter-item"><span data-label>Estado</span><i class="caret"></i></button>
             <div class="menu">
-              <button type="button" data-cond="">Qualquer estado</button>
-              <button type="button" data-cond="novo">Somente novo</button>
+              <button type="button" data-cond="">Qualquer estado (novos + usados)</button>
+              <button type="button" data-cond="novo">Somente novo (全新)</button>
+              <button type="button" data-cond="usado">Somente usado / retirada (二手/拆机)</button>
               <button type="button" data-cond="99">99新 ou melhor</button>
               <button type="button" data-cond="95">95新 ou melhor</button>
             </div>
           </div>
-          <button type="button" id="global-toggle" class="chip" aria-pressed="false">🌍 Global / HK</button>
+          <div class="chip-group">
+            <button type="button" id="check-sellers-btn" class="chip" title="Consulta nota, vendas, avaliações e verificação de identidade dos vendedores da página">🛡 Checar vendedores</button>
+            <button type="button" id="expand-toggle" class="chip" aria-pressed="false" title="Busca em chinês, inglês e variações do termo em paralelo">🌐 Ampliar busca</button>
+            <button type="button" id="global-toggle" class="chip" aria-pressed="false">🌍 Global / HK</button>
+          </div>
           <label class="page-size">Por página
             <select id="page-size" aria-label="Itens por página">
               <option value="12">12</option>
               <option value="24" selected>24</option>
               <option value="36">36</option>
               <option value="48">48</option>
+              <option value="60">60</option>
             </select>
           </label>
         </div>
@@ -158,7 +164,8 @@
           <label data-login><input type="checkbox" data-quick="inspectedPhone" />Inspecionado (严选)</label>
           <label><input type="checkbox" data-flag="ocultar_iscas" />Ocultar iscas e aluguel</label>
           <label><input type="checkbox" data-flag="sem_alertas" />Só sem alertas</label>
-          <label><input type="checkbox" data-flag="similares" />Buscar variações</label>
+          <label title="Busca ao mesmo tempo em chinês, inglês e variações do modelo"><input type="checkbox" data-flag="similares" />Ampliar busca (PT/EN/中文)</label>
+          <label title="Após checar os vendedores, destaca/filtra apenas quem tem nota de confiabilidade 60+"><input type="checkbox" id="trusted-only" />🛡 Só vendedores confiáveis (60+)</label>
           <label title="Mostra apenas anúncios de daigou (代购): compra por encomenda, frete do exterior, duty-free"><input type="checkbox" data-flag="so_daigou" />🛍 Só daigou 代购</label>
           <label class="tr-toggle" title="Traduz os títulos dos anúncios do chinês para o português"><input type="checkbox" id="auto-translate" checked />Traduzir anúncios (PT)</label>
         </div>

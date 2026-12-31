@@ -119,11 +119,11 @@ def _requisitar(lote, de, para, timeout=12):
     return []
 
 
-def _traduzir_lote_rede(lote, de, para):
+def _traduzir_lote_rede(lote, de, para, timeout=12):
     """Tenta o lote inteiro; se falhar, tenta individualmente (mais resiliente)."""
     for tentativa in range(2):
         try:
-            out = _requisitar(lote, de, para)
+            out = _requisitar(lote, de, para, timeout=timeout)
             if len(out) == len(lote):
                 return out
         except Exception:  # noqa: BLE001
@@ -133,14 +133,14 @@ def _traduzir_lote_rede(lote, de, para):
     out = []
     for t in lote:
         try:
-            r = _requisitar([t], de, para)
+            r = _requisitar([t], de, para, timeout=timeout)
             out.append(r[0] if r else t)
         except Exception:  # noqa: BLE001
             out.append(t)
     return out
 
 
-def traduzir_lote(textos, de="zh-CN", para="pt"):
+def traduzir_lote(textos, de="zh-CN", para="pt", timeout=12):
     """Traduz uma lista de textos preservando ordem. Usa cache por texto."""
     global _DIRTY
     if not isinstance(textos, list):
@@ -178,9 +178,9 @@ def traduzir_lote(textos, de="zh-CN", para="pt"):
 
     for lote in lotes:
         originais = [t for _, t in lote]
-        traduzidos = _traduzir_lote_rede(originais, de, para)
-        for (i, _), tr in zip(lote, traduzidos):
-            tr = _pos_processar(tr or originais[0], de, para) if tr else originais[0]
+        traduzidos = _traduzir_lote_rede(originais, de, para, timeout=timeout)
+        for (i, orig_t), tr in zip(lote, traduzidos):
+            tr = _pos_processar(tr or orig_t, de, para) if tr else orig_t
             resultados[i] = tr
             with _LOCK:
                 cache[_chave(textos[i], de, para)] = tr
@@ -195,10 +195,10 @@ def traduzir_lote(textos, de="zh-CN", para="pt"):
     return [r if r is not None else t for r, t in zip(resultados, textos)]
 
 
-def traduzir(texto, de="zh-CN", para="pt"):
+def traduzir(texto, de="zh-CN", para="pt", timeout=12):
     if not (texto or "").strip():
         return ""
-    return traduzir_lote([texto], de, para)[0]
+    return traduzir_lote([texto], de, para, timeout=timeout)[0]
 
 
 def limpar_cache():
