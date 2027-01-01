@@ -3394,7 +3394,7 @@ ${url}`, "Link do anúncio copiado!");
   function cssbuyStatusText(st) {
     if (!st) return "Não foi possível consultar o status do CSSBuy.";
     if (st.conectado) {
-      return `Conectado${st.usuario ? " como " + st.usuario : ""} · token ${st.token_hint || "••••"}${st.saude === false ? " · ⚠ sessão pode ter expirado (refaça o login)" : " · ✓ pronto para ampliar buscas"}`;
+      return `Conectado${st.usuario ? " como " + st.usuario : ""} · token ${st.token_hint || "••••"}${st.saude === false ? " · ⚠ sessão pode ter expirado (refaça o login)" : " · ✓ pronto para ampliar buscas (se o CSSBuy pedir verificação Cloudflare, uma janela do Chromium abre para você clicar)"}`;
     }
     if (st.login_rodando) return "⏳ Janela de login do CSSBuy aberta no Chromium — entre na sua conta e aguarde o token ser salvo; depois clique em Atualizar status.";
     return "Não conectado. Clique em “Abrir login CSSBuy no Chromium”, entre na sua conta e aguarde salvar.";

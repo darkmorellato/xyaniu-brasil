@@ -167,8 +167,12 @@ continuam vindo do Goofish/Hubbuy.
     deduplicação por ID (`fontes_usadas: ["hubbuy", "cssbuy"]`).
 - **Status/desconectar:** `GET /api/cssbuy/status`, `POST /api/cssbuy/login/start`,
   `POST /api/cssbuy/logout`; o status aparece no ⚙ e em `/api/status`.
-- **Atenção:** a sessão CSSBuy expira de tempos em tempos (basta reconectar no ⚙); o site pode pedir
-  verificação Cloudflare/Turnstile em alguns casos; use em ritmo normal (o provedor tem cache de 10 min).
+- **Verificação Cloudflare/Turnstile:** a busca do Xianyu no CSSBuy exige um token Turnstile.
+  Primeiro o servidor tenta a API direta; se o CSSBuy responder `Cloudflare verification failed`,
+  ele abre automaticamente um Chromium com sua sessão (`cssbuy_search.js`) — basta clicar na
+  verificação na janela que aparecer; o resultado é capturado e fica em cache por 10 min.
+  `GOOFISH_CSSBUY_BROWSER=0` desliga esse modo assistido.
+- **Atenção:** a sessão CSSBuy expira de tempos em tempos (basta reconectar no ⚙); use em ritmo normal.
 - **CLI:** `python3 cssbuy_provider.py status` / `python3 cssbuy_provider.py search "llano v12"`.
 
 ## Recursos avancados (novos)

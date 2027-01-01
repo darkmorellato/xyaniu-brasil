@@ -15,6 +15,10 @@ os.environ.setdefault("GOOFISH_SEARCH_CACHE", "/tmp/goofish_br_test_search_cache
 os.environ.setdefault("GOOFISH_WATCHLIST", "/tmp/goofish_br_test_watchlist.json")
 os.environ.setdefault("GOOFISH_WATCH_ALERTS", "/tmp/goofish_br_test_watch_alerts.json")
 os.environ.setdefault("GOOFISH_SELLER_CATALOG", "/tmp/goofish_br_test_seller_catalog.json")
+os.environ["GOOFISH_CSSBUY_SESSION"] = "/tmp/goofish_br_test_cssbuy_default.json"  # nunca lê a sessão real
+os.environ["GOOFISH_CSSBUY_BROWSER"] = "0"
+if os.path.exists("/tmp/goofish_br_test_cssbuy_default.json"):
+    os.unlink("/tmp/goofish_br_test_cssbuy_default.json")
 os.environ["GOOFISH_AI_AUTO_SEARCH"] = "0"  # testes nunca chamam IA de verdade
 os.environ["GOOFISH_WATCH_BG"] = "0"
 os.environ.pop("GOOFISH_FORCE_DIRECT", None)
@@ -1688,6 +1692,25 @@ class CSSBuyProvedor(unittest.TestCase):
         self.assertIn("1110000000999", ids_res)
         self.assertIn("cssbuy", obj["fontes_usadas"])
         self.assertIn("hubbuy", obj["fontes_usadas"])
+
+    def test_cssbuy_cloudflare_usa_navegador_assistido(self):
+        self.cbp.SESSION_FILE.write_text(json.dumps({"token": "tok", "cookies": []}), encoding="utf-8")
+        server._CSSBUY_BROWSER_CACHE.clear()
+        raw = [{"offerId": "978585976963", "title": "Llano V12 via navegador", "price": "168", "platform": "xianyu", "image": "", "storeName": "Loja"}]
+        fake_proc = mock.Mock(stdout=json.dumps({"ok": True, "itens": raw}) + "\n", stderr="", returncode=0)
+        with mock.patch.object(server.cbp, "search", side_effect=self.cbp.CSSBuyError("CSSBuy respondeu: Cloudflare verification failed")), mock.patch.object(
+            server.subprocess, "run", return_value=fake_proc
+        ) as run, mock.patch.dict(os.environ, {"GOOFISH_CSSBUY_BROWSER": "1"}):
+            out = server._fetch_cssbuy("llano散热器v12", 1, timeout=30)
+        self.assertEqual(out, raw)
+        self.assertIn("cssbuy_search.js", " ".join(run.call_args.args[0]))
+        # segunda chamada usa cache do modo assistido (não abre navegador de novo)
+        with mock.patch.dict(os.environ, {"GOOFISH_CSSBUY_BROWSER": "1"}), mock.patch.object(
+            server.cbp, "search", side_effect=self.cbp.CSSBuyError("Cloudflare verification failed")
+        ), mock.patch.object(server.subprocess, "run", return_value=fake_proc) as run2:
+            out2 = server._fetch_cssbuy("llano散热器v12", 1, timeout=30)
+        self.assertEqual(out2, raw)
+        self.assertFalse(run2.called)
 
     def test_endpoints_cssbuy_status_e_logout(self):
         with mock.patch.object(server.cbp, "public_status", return_value={"conectado": False, "token_hint": "", "usuario": ""}):

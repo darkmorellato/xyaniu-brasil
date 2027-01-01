@@ -572,8 +572,58 @@ def _fetch_everyinfra(termo, timeout=20):
     return out
 
 
+_CSSBUY_BROWSER_CACHE = {}
+_CSSBUY_BROWSER_LOCK = threading.Lock()
+_CSSBUY_BROWSER_TTL = 600.0
+
+
+def _fetch_cssbuy_browser(termo, page=1, timeout=115):
+    """Modo assistido: abre um Chromium com a sessão CSSBuy para passar pela verificação Cloudflare
+    (Turnstile) e capturar o resultado da busca do Xianyu. O usuário só clica na verificação na janela."""
+    key = (str(termo or "").lower(), int(page or 1))
+    with PROVIDER_LOCK:
+        hit = _CSSBUY_BROWSER_CACHE.get(key)
+        if hit and time.time() - hit[0] < _CSSBUY_BROWSER_TTL:
+            return [dict(x) for x in hit[1]]
+    if not _CSSBUY_BROWSER_LOCK.acquire(blocking=False):
+        return []
+    try:
+        node = shutil.which("node") or "node"
+        script = os.path.join(BASE, "cssbuy_search.js")
+        if not os.path.isfile(script):
+            return []
+        cmd = [node, script, str(termo), "--page", str(int(page or 1)), "--timeout", str(max(20, int(timeout) - 8))]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=BASE)
+        except subprocess.TimeoutExpired:
+            _provider_fail("cssbuy", "tempo esgotado na verificação do navegador")
+            return []
+        out = (proc.stdout or "").strip().splitlines()
+        data = {}
+        for line in reversed(out):
+            try:
+                data = json.loads(line)
+                break
+            except ValueError:
+                continue
+        if data.get("ok") and isinstance(data.get("itens"), list):
+            itens = [x for x in data["itens"] if isinstance(x, dict) and x.get("offerId")]
+            with PROVIDER_LOCK:
+                _CSSBUY_BROWSER_CACHE[key] = (time.time(), itens)
+                if len(_CSSBUY_BROWSER_CACHE) > 60:
+                    for k in list(_CSSBUY_BROWSER_CACHE.keys())[:20]:
+                        _CSSBUY_BROWSER_CACHE.pop(k, None)
+            return itens
+        motivo = str(data.get("error") or (proc.stderr or "")[-160:] or "sem resposta")
+        _provider_fail("cssbuy", motivo[:120], limite=9999)
+        return []
+    finally:
+        _CSSBUY_BROWSER_LOCK.release()
+
+
 def _fetch_cssbuy(termo, page=1, timeout=35):
-    """Busca no Xianyu usando a conta CSSBuy (se houver sessão salva)."""
+    """Busca no Xianyu usando a conta CSSBuy (se houver sessão salva).
+    Tenta a API direta; se o CSSBuy exigir verificação Cloudflare, usa o modo assistido no Chromium."""
     if not cbp.has_session() or not _provider_disponivel("cssbuy"):
         return []
     t0 = time.time()
@@ -584,7 +634,14 @@ def _fetch_cssbuy(termo, page=1, timeout=35):
         _provider_fail("cssbuy", str(e)[:120], limite=9999)
         return []
     except Exception as e:  # noqa: BLE001
-        _provider_fail("cssbuy", str(e)[:120], limite=5)
+        msg = str(e)
+        if any(k in msg.lower() for k in ("cloudflare", "verification", "verifica", "turnstile")):
+            if os.environ.get("GOOFISH_CSSBUY_BROWSER", "1") != "0":
+                raw = _fetch_cssbuy_browser(termo, page, timeout=max(45, min(115, int(timeout) + 60)))
+                if raw:
+                    _provider_ok("cssbuy", (time.time() - t0) * 1000)
+                return raw
+        _provider_fail("cssbuy", msg[:120], limite=5)
         return []
     if raw:
         _provider_ok("cssbuy", (time.time() - t0) * 1000)
