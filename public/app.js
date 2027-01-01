@@ -3219,19 +3219,43 @@ ${url}`, "Link do anúncio copiado!");
     el.textContent = text;
   }
 
+  const AI_PRESETS = {
+    "opencode-go": { base_url: "https://opencode.ai/inference/go/openai/v1", model: "deepseek-v4.1-flash" },
+    "opencode-console": { base_url: "https://opencode.ai/inference/openai/v1", model: "deepseek-v4.1-flash" },
+    experientiallabs: { base_url: "https://api.experientiallabs.ai/v1", model: "deepseek-v4.1-flash-1214" },
+    custom: null,
+  };
+
+  function aiPresetOf(cfg) {
+    const u = String((cfg && cfg.base_url) || "");
+    if (u.includes("opencode.ai/inference/go") || u.includes("opencode.ai/zen/go")) return "opencode-go";
+    if (u.includes("opencode.ai/inference/openai") || u.includes("opencode.ai/zen")) return "opencode-console";
+    if (u.includes("experientiallabs.ai")) return "experientiallabs";
+    return "custom";
+  }
+
   function openAiSettings(statusMsg = "", statusCls = "") {
     const cfg = state.ai || {};
     const ok = !!cfg.has_key;
+    const preset = aiPresetOf(cfg);
     openModal(
       `<div class="ai-config">
         <h2>⚙ Configurações · IA</h2>
         <p class="hint">A chave fica salva somente no seu computador em <code>${esc(cfg.config_path || "~/.config/goofish-br/ai.json")}</code> (permissão 600) e é usada pelo servidor local. Ela não é devolvida ao navegador depois de salva.</p>
         <form id="ai-settings-form" autocomplete="off">
+          <label class="ai-field">Provedor
+            <select id="ai-provider-preset">
+              <option value="opencode-go"${preset === "opencode-go" ? " selected" : ""}>OpenCode Go (assinatura Go · deepseek-v4.1-flash)</option>
+              <option value="opencode-console"${preset === "opencode-console" ? " selected" : ""}>OpenCode Console (pay-as-you-go · deepseek-v4.1-flash)</option>
+              <option value="experientiallabs"${preset === "experientiallabs" ? " selected" : ""}>Experiential Labs (deepseek-v4.1-flash-1214)</option>
+              <option value="custom"${preset === "custom" ? " selected" : ""}>Personalizado (URL base + modelo manuais)</option>
+            </select>
+          </label>
           <label class="ai-field">URL base (API OpenAI-compatible)
-            <input id="ai-base-url" type="url" spellcheck="false" placeholder="${esc(cfg.default_base_url || "https://api.experientiallabs.ai/v1")}" value="${esc(cfg.base_url || "")}" />
+            <input id="ai-base-url" type="url" spellcheck="false" placeholder="${esc(cfg.default_base_url || "https://opencode.ai/inference/go/openai/v1")}" value="${esc(cfg.base_url || "")}" />
           </label>
           <label class="ai-field">Modelo
-            <input id="ai-model" type="text" spellcheck="false" placeholder="${esc(cfg.default_model || "deepseek-v4.1-flash-1214")}" value="${esc(cfg.model || "")}" />
+            <input id="ai-model" type="text" spellcheck="false" placeholder="${esc(cfg.default_model || "deepseek-v4.1-flash")}" value="${esc(cfg.model || "")}" />
           </label>
           <label class="ai-field">Chave API do opencode-go
             <input id="ai-api-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="${
@@ -3515,6 +3539,17 @@ ${url}`, "Link do anúncio copiado!");
     const next = (cur + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length;
     rows.forEach((r, i) => r.classList.toggle("active", i === next));
     els.q.value = rows[next].dataset.search;
+  });
+
+  document.addEventListener("change", (e) => {
+    if (e.target.id !== "ai-provider-preset") return;
+    const preset = AI_PRESETS[e.target.value];
+    if (!preset) return;
+    const base = $("#ai-base-url");
+    const model = $("#ai-model");
+    if (base) base.value = preset.base_url;
+    if (model) model.value = preset.model;
+    aiConfigStatus("Provedor preenchido — confira a chave e clique em Testar conexão / Salvar.");
   });
 
   document.addEventListener("submit", (e) => {

@@ -1248,7 +1248,8 @@ class AssistenteIA(unittest.TestCase):
     def test_config_salva_mascara_e_remove(self):
         c0 = self.ia.public_config()
         self.assertFalse(c0["has_key"])
-        self.assertEqual(c0["model"], "deepseek-v4.1-flash-1214")
+        self.assertEqual(c0["model"], "deepseek-v4.1-flash")
+        self.assertEqual(c0["base_url"], "https://opencode.ai/inference/go/openai/v1")
         c1 = self.ia.save_config({"api_key": "sk-teste-segredo-1234", "base_url": "https://api.exemplo.ai/v1/", "model": "deepseek-v4.1-flash-1214"})
         self.assertTrue(c1["has_key"])
         self.assertIn("1234", c1["key_hint"])
@@ -1274,6 +1275,12 @@ class AssistenteIA(unittest.TestCase):
         self.assertTrue(c["has_key"])
         self.assertEqual(c["key_hint"][-4:], "9999")
         self.assertEqual(self.ia.load_config()["api_key"], "sk-env-9999")
+        # sem arquivo, chave só da Experiential Labs usa o provedor/modelo dela
+        os.environ.pop("OPENCODE_GO_API_KEY")
+        os.environ["EXPLABS_API_KEY"] = "sk-exp-1111"
+        cfg = self.ia.load_config()
+        self.assertEqual(cfg["base_url"], "https://api.experientiallabs.ai/v1")
+        self.assertEqual(cfg["model"], "deepseek-v4.1-flash-1214")
 
     def _resp(self, content, status=200):
         r = mock.Mock()
@@ -1291,6 +1298,12 @@ class AssistenteIA(unittest.TestCase):
         body = post.call_args.kwargs
         self.assertEqual(post.call_args.args[0], "https://api.exemplo.ai/v1/chat/completions")
         self.assertEqual(body["headers"]["Authorization"], "Bearer sk-x")
+        self.assertNotIn("x-opencode-session", body["headers"])
+        # em endpoint opencode.ai envia o header de sessão exigido pelo Go
+        self.ia.save_config({"base_url": "https://opencode.ai/inference/go/openai/v1", "model": "deepseek-v4.1-flash"})
+        with mock.patch.object(self.ia.requests, "post", return_value=self._resp("OK")) as post2:
+            self.ia.testar()
+        self.assertTrue(post2.call_args.kwargs["headers"].get("x-opencode-session", "").startswith("ses_"))
         # resposta JSON entre markdown é aceita
         parsed = self.ia._extrair_json('```json\n{"consultas": ["a"]}\n```')
         self.assertEqual(parsed, {"consultas": ["a"]})

@@ -99,12 +99,19 @@ Rotas novas: `GET /api/seller?id=&page=&grupo=`, `POST /api/seller/sync` `{id, p
 A IA entra como camada de interpretação e ranking — os anúncios, preços, ids e links
 continuam vindo do Goofish/Hubbuy.
 
-- **Configurar:** clique na engrenagem **⚙** no cabeçalho e informe
-  URL base OpenAI-compatible (padrão `https://api.experientiallabs.ai/v1`), modelo
-  (`deepseek-v4.1-flash-1214`) e a **chave API do opencode-go**. A chave fica só no servidor
-  em `~/.config/goofish-br/ai.json` (permissão 600) e nunca é devolvida ao navegador.
-  Também funciona com variáveis de ambiente: `GOOFISH_AI_API_KEY`, `OPENCODE_GO_API_KEY`,
-  `OPENCODE_API_KEY` ou `EXPLABS_API_KEY`.
+- **Configurar:** clique na engrenagem **⚙** no cabeçalho, escolha o provedor no seletor
+  (OpenCode Go, OpenCode Console, Experiential Labs ou Personalizado), confira URL base/modelo
+  e cole a **chave API do opencode-go**. A chave fica só no servidor em
+  `~/.config/goofish-br/ai.json` (permissão 600) e nunca é devolvida ao navegador.
+  - **OpenCode Go** (assinatura Go, chave `oc_...`): URL base
+    `https://opencode.ai/inference/go/openai/v1`, modelo `deepseek-v4.1-flash` (ou
+    `deepseek-v4.1-flash-fast`). O servidor envia o header `x-opencode-session` exigido pelo Go.
+  - **OpenCode Console** (pay-as-you-go): `https://opencode.ai/inference/openai/v1`,
+    modelo `deepseek-v4.1-flash` (billing pela conta Console).
+  - **Experiential Labs**: `https://api.experientiallabs.ai/v1`, modelo
+    `deepseek-v4.1-flash-1214`.
+  - Também funciona com variáveis de ambiente: `GOOFISH_AI_API_KEY`, `OPENCODE_GO_API_KEY`,
+    `OPENCODE_API_KEY` ou `EXPLABS_API_KEY`.
 - **✨ Melhorar com IA** (na barra de filtros da busca): reescreve a consulta (ex.: `llano v12`
   → `llano散热器v12`, `绿巨能 V12 笔记本散热器`), sugere termos a evitar (`配件`, `支架`,
   `定金`…) e **reordena os anúncios atuais** com nota de relevância 0–100, motivo e riscos

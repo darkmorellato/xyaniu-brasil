@@ -18,17 +18,26 @@ import os
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import requests
 
-DEFAULT_BASE_URL = os.environ.get("GOOFISH_AI_BASE_URL", "https://api.experientiallabs.ai/v1")
-DEFAULT_MODEL = os.environ.get("GOOFISH_AI_MODEL", "deepseek-v4.1-flash-1214")
+OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
+OPENCODE_GO_MODEL = "deepseek-v4.1-flash"
+OPENCODE_CONSOLE_BASE_URL = "https://opencode.ai/inference/openai/v1"
+EXPLABS_BASE_URL = "https://api.experientiallabs.ai/v1"
+EXPLABS_MODEL = "deepseek-v4.1-flash-1214"
+
+DEFAULT_BASE_URL = os.environ.get("GOOFISH_AI_BASE_URL", OPENCODE_GO_BASE_URL)
+DEFAULT_MODEL = os.environ.get("GOOFISH_AI_MODEL", OPENCODE_GO_MODEL)
 AI_CONFIG_FILE = Path(
     os.environ.get("GOOFISH_AI_CONFIG")
     or (Path.home() / ".config" / "goofish-br" / "ai.json")
 )
-ENV_KEYS = ("GOOFISH_AI_API_KEY", "OPENCODE_GO_API_KEY", "EXPLABS_API_KEY", "OPENCODE_API_KEY")
+ENV_KEYS = ("GOOFISH_AI_API_KEY", "OPENCODE_GO_API_KEY", "OPENCODE_API_KEY", "EXPLABS_API_KEY")
+# OpenCode Go exige um id de sessão estável por conversa/cliente.
+SESSION_ID = os.environ.get("GOOFISH_AI_SESSION", "") or f"ses_goofishbr_{uuid.uuid4().hex[:16]}"
 
 _LOCK = threading.RLock()
 _CACHE: dict[str, tuple[float, object]] = {}
@@ -86,15 +95,29 @@ def _mascarar(chave: str) -> str:
     return "•" * 8 + k[-4:]
 
 
+def _defaults_para_ambiente() -> tuple[str, str]:
+    """Sem config salva: escolhe o provedor conforme a variável de ambiente presente."""
+    base_env = os.environ.get("GOOFISH_AI_BASE_URL", "").strip()
+    model_env = os.environ.get("GOOFISH_AI_MODEL", "").strip()
+    if base_env or model_env:
+        return base_env or DEFAULT_BASE_URL, model_env or DEFAULT_MODEL
+    if os.environ.get("OPENCODE_GO_API_KEY") or os.environ.get("OPENCODE_API_KEY"):
+        return OPENCODE_GO_BASE_URL, OPENCODE_GO_MODEL
+    if os.environ.get("EXPLABS_API_KEY") and not os.environ.get("GOOFISH_AI_API_KEY"):
+        return EXPLABS_BASE_URL, EXPLABS_MODEL
+    return DEFAULT_BASE_URL, DEFAULT_MODEL
+
+
 def load_config() -> dict:
     """Config efetiva (arquivo + variáveis de ambiente)."""
     with _LOCK:
         data = _read_file()
     key = str(data.get("api_key") or "").strip() or _env_key()
+    base_padrao, model_padrao = _defaults_para_ambiente()
     return {
         "api_key": key,
-        "base_url": _normalize_base_url(data.get("base_url") or os.environ.get("GOOFISH_AI_BASE_URL") or DEFAULT_BASE_URL),
-        "model": _normalize_model(data.get("model") or os.environ.get("GOOFISH_AI_MODEL") or DEFAULT_MODEL),
+        "base_url": _normalize_base_url(data.get("base_url") or base_padrao),
+        "model": _normalize_model(data.get("model") or model_padrao),
     }
 
 
@@ -212,6 +235,15 @@ def _chat(messages: list[dict], *, temperature: float = 0.1, max_tokens: int = 1
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
+    try:
+        from urllib.parse import urlparse
+
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        host = ""
+    if host == "opencode.ai" or host.endswith(".opencode.ai"):
+        # OpenCode Go recusa requisições sem x-opencode-session (erro MissingSessionID)
+        headers["x-opencode-session"] = SESSION_ID
     started = time.time()
     last_err = None
     for tentativa in range(2):
