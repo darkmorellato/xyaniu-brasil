@@ -6,6 +6,7 @@ Usa o endpoint público do Google Translate (translate_a/t, sem chave), em lote,
 com cache por texto + idioma e um pequeno glossário de termos do Xianyu para
 corrigir traduções literais comuns ("国行" -> "National Bank", "99新" -> "99 novos").
 """
+import concurrent.futures as cf
 import hashlib
 import json
 import os
@@ -97,16 +98,17 @@ def _pos_processar(texto, de, para):
 
 
 def _requisitar(lote, de, para, timeout=12):
-    params = [("client", "gtx"), ("sl", de), ("tl", para)] + [("q", t) for t in lote]
-    r = SESSION.get(URL, params=params, headers=HEADERS, timeout=timeout)
+    params = {"client": "gtx", "sl": de, "tl": para}
+    data = [("q", t) for t in lote]
+    r = SESSION.post(URL, params=params, data=data, headers=HEADERS, timeout=timeout)
     r.raise_for_status()
-    data = r.json()
+    resp = r.json()
     # formatos: ["a", "b"] (lote), "a" (único), ["a"] ou [["a", ...]]
-    if isinstance(data, str):
-        return [data]
-    if isinstance(data, list):
+    if isinstance(resp, str):
+        return [resp]
+    if isinstance(resp, list):
         out = []
-        for x in data:
+        for x in resp:
             if isinstance(x, str):
                 out.append(x)
             elif isinstance(x, list) and x and isinstance(x[0], str):
@@ -119,25 +121,35 @@ def _requisitar(lote, de, para, timeout=12):
     return []
 
 
-def _traduzir_lote_rede(lote, de, para, timeout=12):
-    """Tenta o lote inteiro; se falhar, tenta individualmente (mais resiliente)."""
+def _traduzir_lote_rede_status(lote, de, para, timeout=12):
+    """Tenta o lote inteiro; se falhar, tenta individualmente.
+    Retorna lista de (texto_traduzido, ok) para nunca gravar falhas no cache.
+    """
     for tentativa in range(2):
         try:
             out = _requisitar(lote, de, para, timeout=timeout)
             if len(out) == len(lote):
-                return out
+                return [(tr or orig, bool(tr)) for orig, tr in zip(lote, out)]
         except Exception:  # noqa: BLE001
             pass
         if tentativa == 0:
-            time.sleep(0.6)
+            time.sleep(0.4)
     out = []
     for t in lote:
         try:
             r = _requisitar([t], de, para, timeout=timeout)
-            out.append(r[0] if r else t)
+            if r and r[0]:
+                out.append((r[0], True))
+            else:
+                out.append((t, False))
         except Exception:  # noqa: BLE001
-            out.append(t)
+            out.append((t, False))
     return out
+
+
+def _traduzir_lote_rede(lote, de, para, timeout=12):
+    """Tenta o lote inteiro; se falhar, tenta individualmente (compativel com mocks)."""
+    return [tr for tr, _ok in _traduzir_lote_rede_status(lote, de, para, timeout=timeout)]
 
 
 def traduzir_lote(textos, de="zh-CN", para="pt", timeout=12):
@@ -176,15 +188,32 @@ def traduzir_lote(textos, de="zh-CN", para="pt", timeout=12):
     if atual:
         lotes.append(atual)
 
-    for lote in lotes:
+    def _exec_lote(lote):
         originais = [t for _, t in lote]
-        traduzidos = _traduzir_lote_rede(originais, de, para, timeout=timeout)
-        for (i, orig_t), tr in zip(lote, traduzidos):
-            tr = _pos_processar(tr or orig_t, de, para) if tr else orig_t
+        res = _traduzir_lote_rede(originais, de, para, timeout=timeout)
+        pares = []
+        for orig_t, item in zip(originais, res):
+            if isinstance(item, tuple) and len(item) == 2:
+                pares.append(item)
+            else:
+                val = str(item or "")
+                pares.append((val or orig_t, bool(val) and val != orig_t))
+        return lote, pares
+
+    if len(lotes) > 1:
+        with cf.ThreadPoolExecutor(max_workers=min(3, len(lotes))) as ex:
+            concluidos = list(ex.map(_exec_lote, lotes))
+    else:
+        concluidos = [_exec_lote(lote) for lote in lotes]
+
+    for lote, traduzidos in concluidos:
+        for (i, orig_t), (tr, ok) in zip(lote, traduzidos):
+            tr = _pos_processar(tr or orig_t, de, para) if ok else orig_t
             resultados[i] = tr
-            with _LOCK:
-                cache[_chave(textos[i], de, para)] = tr
-                _DIRTY = True
+            if ok:
+                with _LOCK:
+                    cache[_chave(textos[i], de, para)] = tr
+                    _DIRTY = True
 
     with _LOCK:
         if len(cache) > MAX_CACHE:

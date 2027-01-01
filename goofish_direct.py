@@ -47,6 +47,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -68,6 +69,10 @@ API_SUGGEST = "mtop.taobao.idlemtopsearch.pc.search.suggest"
 API_DETAIL = "mtop.taobao.idle.pc.detail"
 API_AWESOME_DETAIL = "mtop.taobao.idle.awesome.detail"
 API_ITEM_INFO = "mtop.taobao.idle.item.info"
+API_SELLER_HEAD = "mtop.idle.web.user.page.head"
+API_SELLER_ITEMS = "mtop.idle.web.xyh.item.list"
+SELLER_MAX_PAGE = 50
+SELLER_PAGE_SIZE = 20
 
 CMD_SEARCH_SPM = ("a21ybx.search.0.0", "a21ybx.home.searchInput.0")
 CMD_HOME_SPM = ("a21ybx.home.0.0", None)
@@ -228,6 +233,60 @@ def _browser_data(api: str, payload: dict, spm_cnt: str | None, spm_pre: str | N
     raise GoofishTimeout(f"goofish_browser.js: {ret}") if "timeout" in str(res.get("error", "")).lower() else GoofishError(f"goofish_browser.js: {ret}")
 
 
+# Pool de sessoes HTTP thread-local + cache de token anonimo (_m_h5_tk)
+# para manter TLS keep-alive e evitar o 1o round-trip FAIL_SYS_TOKEN_EMPTY.
+_TLS = threading.local()
+_TOKEN_LOCK = threading.Lock()
+_SHARED_TOKENS: dict[str, tuple[float, str, str]] = {}
+_TOKEN_TTL = 1800.0
+
+
+def _session_key() -> tuple:
+    p = cookie_path()
+    try:
+        mtime = p.stat().st_mtime if p.is_file() else 0.0
+    except OSError:
+        mtime = 0.0
+    return (
+        os.environ.get("GOOFISH_COOKIES", ""),
+        proxy_url() or "",
+        str(p),
+        mtime,
+    )
+
+
+def _get_shared_session() -> requests.Session:
+    key = _session_key()
+    cached = getattr(_TLS, "session", None)
+    cached_key = getattr(_TLS, "session_key", None)
+    if cached is not None and cached_key == key:
+        return cached
+    if cached is not None:
+        try:
+            cached.close()
+        except Exception:  # noqa: BLE001
+            pass
+    s = _new_session()
+    with _TOKEN_LOCK:
+        tk = _SHARED_TOKENS.get(proxy_url() or "")
+    if tk and time.time() - tk[0] < _TOKEN_TTL:
+        if not any(c.name == "_m_h5_tk" for c in s.cookies):
+            s.cookies.set("_m_h5_tk", tk[1], domain=".goofish.com")
+        if tk[2] and not any(c.name == "_m_h5_tk_enc" for c in s.cookies):
+            s.cookies.set("_m_h5_tk_enc", tk[2], domain=".goofish.com")
+    _TLS.session = s
+    _TLS.session_key = key
+    return s
+
+
+def _remember_tokens(session: requests.Session) -> None:
+    tk = next((c.value for c in reversed(list(session.cookies)) if c.name == "_m_h5_tk"), "")
+    tk_enc = next((c.value for c in reversed(list(session.cookies)) if c.name == "_m_h5_tk_enc"), "")
+    if tk:
+        with _TOKEN_LOCK:
+            _SHARED_TOKENS[proxy_url() or ""] = (time.time(), tk, tk_enc)
+
+
 def _api_data(
     api: str,
     payload: dict,
@@ -238,7 +297,7 @@ def _api_data(
 ) -> dict:
     if use_browser():
         return _browser_data(api, payload, spm_cnt, spm_pre, timeout)
-    s = _new_session()
+    s = _get_shared_session()
     j = _request(
         s,
         api,
@@ -271,6 +330,12 @@ def _new_session(cookies: dict | None = None) -> requests.Session:
     proxy = proxy_url()
     if proxy:
         s.proxies = {"http": proxy, "https": proxy}
+    try:
+        adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=16)
+        s.mount("https://", adapter)
+        s.mount("http://", adapter)
+    except Exception:  # noqa: BLE001
+        pass
     return s
 
 
@@ -338,6 +403,7 @@ def _request(
             raise GoofishTimeout(f"tempo esgotado em {api}: {e}") from e
         except requests.RequestException as e:
             raise GoofishError(f"falha de conexao em {api}: {e}") from e
+        _remember_tokens(session)
         try:
             j = r.json()
         except ValueError:
@@ -351,7 +417,11 @@ def _request(
             raise GoofishTimeout(f"gateway respondeu {ret} em {api}")
         if "SUCCESS" in ret:
             return j
-        if _is_login_error(ret) or _is_risk_error(ret):
+        if _is_risk_error(ret):
+            raise GoofishRiskError(
+                f"Goofish bloqueou/pediu validacao (risco) em {api}: {ret}"
+            )
+        if _is_login_error(ret):
             raise GoofishLoginRequired(
                 f"Goofish pediu login/validacao em {api}: {ret}"
             )
@@ -708,7 +778,8 @@ def suggest(keyword: str, timeout: float = 10.0) -> list[dict]:
     out = []
     for it in data.get("items") or []:
         text = _first(
-            it.get("text") if isinstance(it, dict) else it,
+            it.get("suggest") if isinstance(it, dict) else it,
+            it.get("text") if isinstance(it, dict) else "",
             it.get("showText") if isinstance(it, dict) else "",
             it.get("word") if isinstance(it, dict) else "",
         )
@@ -720,6 +791,233 @@ def suggest(keyword: str, timeout: float = 10.0) -> list[dict]:
                 }
             )
     return out
+
+
+# ---------------------------------------------------------------------------
+# Vendedores (funcionam sem login: page.head + xyh.item.list)
+# ---------------------------------------------------------------------------
+def _int_ou_none(v):
+    try:
+        if v in (None, "", "-"):
+            return None
+        return int(float(str(v).replace(",", "")))
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_seller_profile(data: dict, uid: str) -> dict:
+    data = data or {}
+    base_info = data.get("baseInfo") or {}
+    module = data.get("module") or {}
+    base = module.get("base") or {}
+    shop = module.get("shop") or {}
+    social = module.get("social") or {}
+    tabs = module.get("tabs") or {}
+    item_tab = tabs.get("item") if isinstance(tabs.get("item"), dict) else {}
+    rate_tab = tabs.get("rate") if isinstance(tabs.get("rate"), dict) else {}
+    tags_raw = base.get("ylzTags") or []
+    tags = []
+    for t in tags_raw:
+        if isinstance(t, dict):
+            txt = _first(t.get("text"), t.get("title"), t.get("name"))
+            if txt and txt not in tags:
+                tags.append(_clean(txt))
+    avatar = base.get("avatar")
+    if isinstance(avatar, dict):
+        avatar = avatar.get("avatar") or avatar.get("url")
+    flags = base_info.get("tags") if isinstance(base_info.get("tags"), dict) else {}
+    verified = bool(
+        flags.get("real_name_certification_77")
+        or flags.get("real_person_certification_77")
+        or flags.get("idle_zhima_zheng")
+        or flags.get("tb_xianyu_user")
+    )
+    praise = _int_ou_none(shop.get("praiseRatio"))
+    review_num = _int_ou_none(shop.get("reviewNum"))
+    item_count = _int_ou_none(item_tab.get("number"))
+    followers = _int_ou_none(social.get("followers"))
+    following = _int_ou_none(social.get("following"))
+    nick = _first(base.get("displayName"), base.get("nick"), base_info.get("displayName"))
+    bio = _clean(base.get("introduction"))
+    profile = {
+        "seller_id": str(uid),
+        "nick": nick,
+        "avatar": _https(_clean(avatar)),
+        "bio": bio,
+        "tags": tags[:8],
+        "level": _clean(shop.get("level")),
+        "praise_pct": praise,
+        "reviews": review_num,
+        "score": _int_ou_none(shop.get("score")),
+        "followers": followers,
+        "following": following,
+        "items_total": item_count,
+        "reviews_total": _int_ou_none(rate_tab.get("number")),
+        "verified": verified,
+        "user_type": _int_ou_none(base_info.get("userType")),
+        "business_quality": _clean((shop.get("businessQuality") or {}).get("type"))
+        if isinstance(shop.get("businessQuality"), dict)
+        else "",
+        "url_goofish": f"https://www.goofish.com/personal?userId={uid}",
+        "fonte": "goofish",
+    }
+    profile = {k: v for k, v in profile.items() if v not in (None, "", [])}
+    vinfo = {}
+    if item_count is not None:
+        vinfo["total_itens"] = item_count
+    if review_num is not None:
+        vinfo["avaliacao_pct"] = praise if praise is not None else None
+        vinfo["avaliacoes"] = review_num
+    if verified:
+        vinfo["identidade_verificada"] = True
+    if tags:
+        vinfo["tags"] = tags[:6]
+    if bio:
+        vinfo["resumo"] = bio[:200]
+    try:
+        import compra as _compra
+
+        vinfo = {k: v for k, v in vinfo.items() if v not in (None, "")}
+        if vinfo:
+            vinfo["confiabilidade"] = _compra.avaliar_vendedor(vinfo)
+    except Exception:  # noqa: BLE001
+        pass
+    if vinfo:
+        profile["vendedor_info"] = vinfo
+    return profile
+
+
+def seller_profile(seller_id: str, timeout: float = 18.0) -> dict:
+    """Perfil publico do vendedor (funciona sem login)."""
+    uid = re.sub(r"\D", "", str(seller_id or ""))
+    if not uid:
+        raise GoofishError("seller_id invalido")
+    data = _api_data(API_SELLER_HEAD, {"self": False, "userId": uid}, timeout=timeout)
+    return _parse_seller_profile(data, uid)
+
+
+def _labels_from_card(card_data: dict) -> list[str]:
+    out = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            if isinstance(o.get("tagList"), list):
+                for t in o["tagList"]:
+                    txt = ""
+                    if isinstance(t, dict):
+                        txt = _first(t.get("text"), t.get("title"), (t.get("data") or {}).get("text"))
+                    elif isinstance(t, str):
+                        txt = t
+                    if txt and txt not in out:
+                        out.append(_clean(txt))
+            elif isinstance(o.get("text"), str) and len(o["text"]) <= 12 and o["text"] not in out:
+                # tags simples dentro de itemLabelDataVO
+                pass
+            for v in o.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(o, list):
+            for x in o:
+                walk(x)
+
+    walk(card_data.get("itemLabelDataVO"))
+    return out
+
+
+def seller_items(
+    seller_id: str,
+    page: int = 1,
+    page_size: int = SELLER_PAGE_SIZE,
+    *,
+    group_id: str | int | None = None,
+    group_name: str | None = None,
+    default_group: bool | None = None,
+    taxa: float | None = None,
+    seller: dict | None = None,
+    timeout: float = 18.0,
+) -> dict:
+    """Anuncios de um vendedor (funciona sem login), paginados.
+
+    O Goofish limita a 20 itens por pagina e 50 paginas (1000 itens) por grupo
+    sem login; grupos diferentes podem ser consultados separadamente.
+    """
+    uid = re.sub(r"\D", "", str(seller_id or ""))
+    if not uid:
+        raise GoofishError("seller_id invalido")
+    page = max(1, min(int(page or 1), SELLER_MAX_PAGE))
+    page_size = max(1, min(int(page_size or SELLER_PAGE_SIZE), SELLER_PAGE_SIZE))
+    payload = {
+        "needGroupInfo": page == 1,
+        "pageNumber": page,
+        "userId": uid,
+        "pageSize": page_size,
+    }
+    if group_id not in (None, ""):
+        payload["groupId"] = group_id
+    if group_name:
+        payload["groupName"] = group_name
+    if default_group is not None:
+        payload["defaultGroup"] = bool(default_group)
+    data = _api_data(API_SELLER_ITEMS, payload, timeout=timeout)
+    nick = _first((seller or {}).get("nick"), (seller or {}).get("displayName"))
+    avatar = _https(_clean((seller or {}).get("avatar")))
+    out, vistos = [], set()
+    for c in data.get("cardList") or []:
+        item = _parse_card(c, taxa)
+        if not item or item["id"] in vistos:
+            continue
+        vistos.add(item["id"])
+        card_data = (c or {}).get("cardData") or {}
+        extra_tags = _labels_from_card(card_data)
+        if extra_tags:
+            merged = list(item.get("tags") or [])
+            for t in extra_tags:
+                if t not in merged:
+                    merged.append(t)
+            item["tags"] = merged
+            if not item.get("condicao"):
+                item["condicao"] = _condition_from_tags(merged, item.get("titulo") or "")
+        item["seller_id"] = uid
+        if nick and not item.get("loja"):
+            item["loja"] = nick
+        if avatar and not item.get("avatar_vendedor"):
+            item["avatar_vendedor"] = avatar
+        out.append(item)
+    groups = []
+    for g in data.get("itemGroupList") or []:
+        if not isinstance(g, dict):
+            continue
+        gid = g.get("groupId")
+        if gid in (None, ""):
+            continue
+        groups.append(
+            {
+                "group_id": gid,
+                "group_name": _clean(g.get("groupName")),
+                "item_count": _int_ou_none(g.get("itemNumber")),
+                "default": bool(g.get("defaultGroup")),
+            }
+        )
+    has_more = bool(data.get("nextPage")) and page < SELLER_MAX_PAGE
+    total = None
+    if groups:
+        for g in groups:
+            if group_id in (None, "") and g.get("default"):
+                total = g.get("item_count")
+                break
+            if group_id not in (None, "") and str(g.get("group_id")) == str(group_id):
+                total = g.get("item_count")
+                break
+    return {
+        "seller_id": uid,
+        "page": page,
+        "page_size": page_size,
+        "itens": out,
+        "has_more": has_more,
+        "max_page": SELLER_MAX_PAGE,
+        "total": total,
+        "groups": groups,
+    }
 
 
 def _flow_strings(data, chaves):
@@ -981,7 +1279,7 @@ def detail_public(item_id: str, taxa: float | None = None) -> dict:
         try:
             data = _api_data(API_AWESOME_DETAIL, {"itemId": iid}, spm_cnt=CMD_ITEM_SPM[0], timeout=18)
             return _parse_awesome_detail(data, iid, taxa)
-        except GoofishLoginRequired as e:
+        except (GoofishRiskError, GoofishLoginRequired) as e:
             # RGV587/risco: nao insiste por 2 min, usa o fallback
             _AWESOME_BLOCK_UNTIL = time.time() + 120
             erro_awesome = e
@@ -1137,6 +1435,14 @@ def main():
     p_rec.add_argument("item_id")
     p_rec.add_argument("--limit", type=int, default=20)
     p_rec.add_argument("--json", action="store_true")
+    p_sel = sub.add_parser("seller")
+    p_sel.add_argument("seller_id")
+    p_sel.add_argument("--json", action="store_true")
+    p_si = sub.add_parser("seller-items")
+    p_si.add_argument("seller_id")
+    p_si.add_argument("--page", type=int, default=1)
+    p_si.add_argument("--limit", type=int, default=20)
+    p_si.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
     try:
@@ -1160,6 +1466,15 @@ def main():
         elif args.cmd == "recommend":
             itens = recommend(args.item_id)
             _print_items(itens[: args.limit], args.json)
+        elif args.cmd == "seller":
+            prof = seller_profile(args.seller_id)
+            print(json.dumps(prof, ensure_ascii=False, indent=2))
+        elif args.cmd == "seller-items":
+            res = seller_items(args.seller_id, page=args.page)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                _print_items(res["itens"][: args.limit], False)
     except GoofishError as e:
         print(f"Erro Goofish: {e}", file=sys.stderr)
         sys.exit(2)

@@ -33,7 +33,7 @@ def _afirmado(texto, padrao):
 def nota_condicao(titulo):
     """Nota 0-100 (100 = novo/lacrado) ou None se o anuncio nao informa."""
     t = titulo or ""
-    if re.search(r"几乎全新|准新|仅拆|拆封未用|仅开封", t):
+    if _afirmado(t, r"几乎全新|准新|仅拆|拆封未用|仅开封"):
         return 98
     m = re.search(r"(?<![\d.])(\d{1,2}(?:\.\d)?)\s*成新", t)
     if m:
@@ -43,7 +43,12 @@ def nota_condicao(titulo):
     if m:
         v = float(m.group(1))
         return int(v * 10) if v < 10 else int(v)
-    if re.search(r"全新(?!电池|屏|后盖|外壳|原装屏|款)|未拆封|未激活|未开封|未使用|未拆(?![修机])", t):
+    novo_re = (
+        r"(?<!送)(?<!附)(?<!配)(?<!带)(?<!赠)(?<!赠送)"
+        r"全新(?!电池|屏|屏幕|后盖|外壳|原装屏|款|壳|手机壳|保护壳|套|皮套|贴膜|膜|包装|盒|配件|充电器|数据线|线|表带|更换|换)"
+        r"|未拆封|未激活|未开封|未使用|未拆(?![修机])"
+    )
+    if _afirmado(t, novo_re) and not re.search(r"官翻|翻新", t):
         return 100
     return None
 
@@ -120,7 +125,12 @@ def extrair_capacidades(texto):
     t = str(texto or "")
     caps = []
     for m in _CAP_UNIT_RE.finditer(t):
-        rot = _norm_cap(re.sub(r"[^0-9]", "", m.group(2)), re.sub(r"[^A-Za-z]", "", m.group(2)))
+        ram, raw_cap = m.group(1), m.group(2)
+        num_s = re.sub(r"[^0-9]", "", raw_cap)
+        unit_s = re.sub(r"[^A-Za-z]", "", raw_cap)
+        if not _cap_valida(ram, num_s, unit_s):
+            continue
+        rot = _norm_cap(num_s, unit_s)
         if rot not in caps:
             caps.append(rot)
     for m in _CAP_BARE_RE.finditer(t):
@@ -178,11 +188,30 @@ _CAP_UNIT_RE = re.compile(
 )
 _CAP_PRICE_RE = re.compile(
     r"(?<!\d)(?:(\d{1,2})\s*[+＋]\s*)?(\d{1,4}\s*(?:GB|TB|G|T))(?![A-Za-z])"
-    r"[^\dA-Za-z]{0,6}?[¥￥]?\s*(\d{3,6}(?:\.\d+)?)",
+    r"[^\dA-Za-z]{0,6}?[¥￥]?\s*(\d{3,6}(?:\.\d+)?)(?![A-Za-z\d])",
     re.I,
 )
-_CAP_BARE_RE = re.compile(r"(?<!\d)(64|128|256|512|1024)\s*[:：]\s*[¥￥]?\s*(\d{3,6}(?:\.\d+)?)")
+_CAP_BARE_RE = re.compile(r"(?<!\d)(64|128|256|512|1024)\s*[:：]\s*[¥￥]?\s*(\d{3,6}(?:\.\d+)?)(?![A-Za-z\d])")
 _CAP_VALUES = {64, 128, 256, 512, 1024}
+_CAP_G_BARE_VALID = {6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 250, 256, 500, 512, 1000, 1024}
+
+
+def _cap_valida(ram, num_s, unit_s):
+    """Ignora geracoes de rede (2G/3G/4G/5G) e pesos em gramas (ex.: 1200g)."""
+    try:
+        n = int(num_s)
+    except (TypeError, ValueError):
+        return False
+    u = (unit_s or "").upper().replace(" ", "")
+    if n <= 0:
+        return False
+    if u in ("T", "TB"):
+        return n <= 20
+    if u == "G" and not ram:
+        return n in _CAP_G_BARE_VALID
+    if u == "GB":
+        return 1 <= n <= 2048
+    return n in _CAP_G_BARE_VALID or (bool(ram) and n in (4, 6, 8, 12, 16, 24, 32, 64, 128, 256, 512, 1024))
 
 
 def _norm_cap(num, unit):
@@ -225,7 +254,11 @@ def extrair_versoes(texto, preco_base=None, titulo=None):
     # pares capacidade + preco (ex.: "1TB ¥11500", "512GB～8899", "12+512G 8450")
     for m in _CAP_PRICE_RE.finditer(t):
         ram, cap, pr = m.group(1), m.group(2), m.group(3)
-        rot = _norm_cap(re.sub(r"[^0-9]", "", cap), re.sub(r"[^A-Za-z]", "", cap))
+        num_s = re.sub(r"[^0-9]", "", cap)
+        unit_s = re.sub(r"[^A-Za-z]", "", cap)
+        if not _cap_valida(ram, num_s, unit_s):
+            continue
+        rot = _norm_cap(num_s, unit_s)
         if ram:
             rot = f"{ram}+{rot}"
         add(rot, float(pr))
@@ -237,7 +270,11 @@ def extrair_versoes(texto, preco_base=None, titulo=None):
     # demais capacidades citadas sem preco (ex.: "1TB" no meio da descricao)
     for m in _CAP_UNIT_RE.finditer(t):
         ram, cap = m.group(1), m.group(2)
-        rot = _norm_cap(re.sub(r"[^0-9]", "", cap), re.sub(r"[^A-Za-z]", "", cap))
+        num_s = re.sub(r"[^0-9]", "", cap)
+        unit_s = re.sub(r"[^A-Za-z]", "", cap)
+        if not _cap_valida(ram, num_s, unit_s):
+            continue
+        rot = _norm_cap(num_s, unit_s)
         if ram:
             rot = f"{ram}+{rot}"
         add(rot, None)
@@ -270,12 +307,12 @@ def sub_condicao(titulo, nota=None):
     # evita falso positivo de "lacrado" quando o proprio titulo cita官换/官翻/拆封未用/仅拆
     if re.search(r"官换|售后换新|换新机", t):
         return "troca_garantia"
-    if re.search(r"拆封未用|仅拆封|仅开封|仅拆|几乎全新|准新", t):
+    if _afirmado(t, r"拆封未用|仅拆封|仅开封|仅拆|几乎全新|准新"):
         return "aberto_sem_uso"
-    if re.search(r"全新未拆|未拆封|未开封|未激活|原封|塑封未拆", t):
+    if _afirmado(t, r"全新未拆|未拆封|未开封|未激活|原封|塑封未拆"):
         if not re.search(r"官翻|翻新", t):
             return "lacrado"
-    if nota is not None and nota >= 100:
+    if nota is not None and nota >= 100 and not re.search(r"官翻|翻新", t):
         return "novo"
     if (nota is not None and nota < 100) or re.search(r"二手|拆机|自用|闲置|成色|微瑕|使用痕迹|轻微划痕", t):
         return "usado"

@@ -296,15 +296,21 @@ class Tradutor(unittest.TestCase):
     def test_lote_ordem_e_cache(self):
         resp = mock.Mock()
         resp.json.return_value = ["um", "dois"]
-        with mock.patch.object(self.at.SESSION, "get", return_value=resp) as get:
+        with mock.patch.object(self.at.SESSION, "post", return_value=resp) as post:
             r1 = self.at.traduzir_lote(["a", "b"], "zh-CN", "pt")
             r2 = self.at.traduzir_lote(["a", "b"], "zh-CN", "pt")
         self.assertEqual(r1, ["um", "dois"])
         self.assertEqual(r2, ["um", "dois"])
-        self.assertEqual(get.call_count, 1)
+        self.assertEqual(post.call_count, 1)
+
+    def test_falha_nao_e_cacheada(self):
+        with mock.patch.object(self.at.SESSION, "post", side_effect=RuntimeError("offline")):
+            r1 = self.at.traduzir_lote(["你好"], "zh-CN", "pt")
+        self.assertEqual(r1, ["你好"])
+        self.assertEqual(self.at._CACHE, {})
 
     def test_vazio_preservado(self):
-        with mock.patch.object(self.at.SESSION, "get", side_effect=RuntimeError("sem rede")):
+        with mock.patch.object(self.at.SESSION, "post", side_effect=RuntimeError("sem rede")):
             self.assertEqual(self.at.traduzir_lote(["", "  "], "zh-CN", "pt"), ["", "  "])
 
     def test_do_translate_get_e_post(self):
@@ -514,11 +520,34 @@ class Http(unittest.TestCase):
         cls.srv.server_close()
 
     def get(self, path):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(self.url + path, timeout=10) as r:
+            with opener.open(self.url + path, timeout=10) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
             return e.code, e.read()
+
+    def post(self, path, body=b"{}", headers=None):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            self.url + path,
+            data=body,
+            headers={"Content-Type": "application/json", **(headers or {})},
+            method="POST",
+        )
+        try:
+            with opener.open(req, timeout=10) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def test_post_csrf_e_tamanho(self):
+        status, _ = self.post("/api/watchlist", b"{}", headers={"Origin": "https://evil.example"})
+        self.assertEqual(status, 403)
+        status2, _ = self.post("/api/watchlist", b"{}", headers={"Origin": "http://127.0.0.1:9999"})
+        self.assertEqual(status2, 400)  # origem loopback aceita; falta campo itens
+        status3, _ = self.post("/api/translate", b"{}", headers={"Content-Length": str(10 * 1024 * 1024)})
+        self.assertEqual(status3, 413)
 
     def test_arquivos(self):
         for path in ("/", "/app.js", "/styles.css", "/?q=iphone"):
@@ -863,6 +892,300 @@ class CompraSeguraNovos(unittest.TestCase):
         self.assertEqual(obj["itens"][0]["id"], "1110000000999")
         self.assertIn("4090 笔记本", obj["consultas_sugeridas"])
         self.assertIn("4090 游戏本", obj["consultas_sugeridas"])
+
+    def test_capacidades_ignoram_5g_e_pesos(self):
+        self.assertEqual(compra.extrair_capacidades("iPhone 15 5G 256GB 4999"), ["256GB"])
+        self.assertEqual(compra.extrair_versoes("iPhone 15 5G 256GB 4999", 4999), [])
+        self.assertEqual(compra.extrair_capacidades("咖啡豆 1200g 4G 128GB"), ["128GB"])
+        v = compra.extrair_versoes("4+64G 500 8+256G 999", 500)
+        self.assertEqual([x["rotulo"] for x in v], ["4+64GB", "8+256GB"])
+        self.assertEqual(v[0]["preco"], 500.0)
+        self.assertEqual(v[1]["preco"], 999.0)
+
+    def test_condicao_negacao_e_brinde_novo(self):
+        a1 = compra.analisar("非全新未拆 实拍", 1000)
+        self.assertNotEqual(a1["sub_condicao"], "lacrado")
+        self.assertIsNone(a1["nota_condicao"])
+        a2 = compra.analisar("自用iPhone 15 送全新手机壳 3000", 3000)
+        self.assertNotEqual(a2["nota_condicao"], 100)
+        self.assertNotEqual(a2["sub_condicao"], "novo")
+        a3 = compra.analisar("官翻全新 iPhone 15 256GB", 3500)
+        self.assertNotEqual(a3["sub_condicao"], "lacrado")
+        self.assertNotEqual(a3["sub_condicao"], "novo")
+        self.assertTrue(any(x["id"] == "recondicionado" for x in a3["alertas"]))
+
+    def test_do_item_reanalisa_descricao_completa(self):
+        server.ITEM_CACHE.clear()
+        server.ITEM_DETAIL_CACHE.clear()
+        server.ITEM_CACHE["999000111222"] = {
+            "id": "999000111222",
+            "titulo": "iPhone 15 Pro",
+            "preco_cny": 200.0,
+            "alertas": [],
+        }
+        fake_det = {
+            "id": "999000111222",
+            "titulo": "iPhone 15 Pro",
+            "descricao": "iPhone 15 Pro 定金 勿直接拍 曾进水",
+            "preco_cny": 200.0,
+            "imagens": ["https://img.alicdn.com/a.jpg"],
+        }
+        with mock.patch.object(server.gd, "detail_public", return_value=fake_det), mock.patch.object(
+            server.compra, "cotacao", return_value=COTACAO
+        ):
+            obj, st = server.do_item({"id": ["999000111222"], "refresh": ["1"]})
+        self.assertEqual(st, 200)
+        ids = {a["id"] for a in obj["item"]["alertas"]}
+        self.assertIn("sinal", ids)
+        self.assertIn("agua", ids)
+
+    def test_do_sellers_para_ao_receber_risco(self):
+        server.ITEM_DETAIL_CACHE.clear()
+        chamadas = []
+
+        def fake_det(oid, taxa=None):
+            chamadas.append(oid)
+            raise gd.GoofishRiskError("RGV587")
+
+        with mock.patch.object(server.gd, "detail_public", side_effect=fake_det), mock.patch.object(
+            server.compra, "cotacao", return_value=COTACAO
+        ):
+            obj, st = server.do_sellers({"ids": ["100001", "100002", "100003", "100004", "100005", "100006"]})
+        self.assertEqual(st, 200)
+        self.assertEqual(obj["vendedores"], {})
+        self.assertLess(len(chamadas), 6)
+
+    def test_goofish_direct_erros_separados_e_webhook_sanitizado(self):
+        s = gd._new_session({})
+        resp_risk = mock.Mock()
+        resp_risk.json.return_value = {"ret": ["RGV587_ERROR::SM::哎哟喂"]}
+        with mock.patch.object(s, "post", return_value=resp_risk):
+            with self.assertRaises(gd.GoofishRiskError):
+                gd._request(s, gd.API_AWESOME_DETAIL, {"itemId": "1"}, retries_token=0)
+        resp_sess = mock.Mock()
+        resp_sess.json.return_value = {"ret": ["FAIL_SYS_SESSION_EXPIRED::Session"]}
+        with mock.patch.object(s, "post", return_value=resp_sess):
+            with self.assertRaises(gd.GoofishLoginRequired):
+                gd._request(s, gd.API_SEARCH, {"keyword": "x"}, retries_token=0)
+
+        old_w, old_a = server.WATCH_FILE, server.WATCH_ALERTS_FILE
+        try:
+            obj, st = server.do_watchlist(payload={"itens": [], "webhook": "file:///etc/passwd"})
+            self.assertEqual(st, 200)
+            self.assertEqual(server._watch_load().get("webhook"), "")
+            server._alerts_save([{"ts": 100, "texto": "antigo"}, {"ts": 200, "texto": "novo"}])
+            al = server._alerts_load()
+            self.assertEqual([x["ts"] for x in al], [200, 100])
+        finally:
+            for f in (old_w, old_a):
+                if os.path.exists(f):
+                    os.unlink(f)
+
+
+class VendedoresCatalogo(unittest.TestCase):
+    """Vendedores do Goofish (sem login) + catálogo local, tudo com mocks offline."""
+
+    def setUp(self):
+        self.tmp = "/tmp/goofish_br_test_seller_catalog.json"
+        if os.path.exists(self.tmp):
+            os.unlink(self.tmp)
+        self._old_file = server.SELLER_CATALOG_FILE
+        server.SELLER_CATALOG_FILE = self.tmp
+        server._catalog_reset_cache()
+        server._SELLER_PROFILE_CACHE.clear()
+        server._SELLER_GROUPS.clear()
+
+    def tearDown(self):
+        server.SELLER_CATALOG_FILE = self._old_file
+        server._catalog_reset_cache()
+        server._SELLER_PROFILE_CACHE.clear()
+        server._SELLER_GROUPS.clear()
+        if os.path.exists(self.tmp):
+            os.unlink(self.tmp)
+
+    def _perfil(self, uid="900001"):
+        return {
+            "seller_id": uid,
+            "nick": "Loja Teste",
+            "avatar": "https://img.alicdn.com/a.jpg",
+            "bio": "loja de teste",
+            "tags": ["卖家信用极好"],
+            "level": "L5",
+            "praise_pct": 99,
+            "reviews": 100,
+            "followers": 50,
+            "items_total": 120,
+            "verified": True,
+            "url_goofish": f"https://www.goofish.com/personal?userId={uid}",
+            "vendedor_info": {"total_itens": 120, "avaliacao_pct": 99, "confiabilidade": {"score": 95, "nivel": "otima"}},
+        }
+
+    def _card(self, oid, title, price, extra_tag=None):
+        card_data = {
+            "detailParams": {
+                "itemId": oid, "title": title, "soldPrice": str(price),
+                "picUrl": "https://img.alicdn.com/x.jpg",
+            }
+        }
+        if extra_tag:
+            card_data["itemLabelDataVO"] = {"r2": {"tagList": [{"text": extra_tag}]}}
+        return {"cardType": 1, "cardData": card_data}
+
+    def test_parse_seller_profile_anonimo(self):
+        data = {
+            "baseInfo": {"kcUserId": "900001", "userType": 1, "tags": {"real_name_certification_77": True}},
+            "module": {
+                "base": {"displayName": "Loja Teste", "avatar": {"avatar": "http://img.alicdn.com/a.jpg"},
+                         "introduction": "  <b>loja</b>  teste ", "ylzTags": [{"text": "卖家信用极好"}]},
+                "shop": {"level": "L5", "praiseRatio": 99, "reviewNum": 100, "score": 500},
+                "social": {"followers": "50", "following": "3"},
+                "tabs": {"item": {"number": 120}, "rate": {"number": "100"}},
+            },
+        }
+        p = gd._parse_seller_profile(data, "900001")
+        self.assertEqual(p["nick"], "Loja Teste")
+        self.assertEqual(p["avatar"], "https://img.alicdn.com/a.jpg")
+        self.assertEqual(p["bio"], "loja teste")
+        self.assertEqual(p["followers"], 50)
+        self.assertEqual(p["following"], 3)
+        self.assertEqual(p["items_total"], 120)
+        self.assertEqual(p["praise_pct"], 99)
+        self.assertTrue(p["verified"])
+        self.assertEqual(p["url_goofish"], "https://www.goofish.com/personal?userId=900001")
+        self.assertIn("confiabilidade", p["vendedor_info"])
+
+    def test_seller_items_paginacao_grupos_e_campos(self):
+        resp = {
+            "cardList": [self._card("101", "iPhone 15 全新", 4000, extra_tag="包邮")],
+            "nextPage": True,
+            "itemGroupList": [
+                {"groupId": 1, "groupName": "全部", "itemNumber": 500, "defaultGroup": True},
+                {"groupId": 2, "groupName": "手机", "itemNumber": 20, "defaultGroup": False},
+            ],
+        }
+        with mock.patch.object(gd, "_api_data", return_value=resp) as m:
+            out = gd.seller_items("900001", page=1, page_size=99, seller={"nick": "Loja Teste", "avatar": "https://x/a.jpg"})
+        self.assertEqual(len(out["itens"]), 1)
+        it = out["itens"][0]
+        self.assertEqual(it["id"], "101")
+        self.assertEqual(it["seller_id"], "900001")
+        self.assertEqual(it["loja"], "Loja Teste")
+        self.assertEqual(it["avatar_vendedor"], "https://x/a.jpg")
+        self.assertIn("包邮", it["tags"])
+        self.assertTrue(out["has_more"])
+        self.assertEqual(out["total"], 500)
+        self.assertEqual([g["group_name"] for g in out["groups"]], ["全部", "手机"])
+        # payload limitado a 20 por pagina e maximo de 50 paginas
+        payload = m.call_args[0][1]
+        self.assertEqual(payload["pageSize"], 20)
+        with mock.patch.object(gd, "_api_data", return_value={"cardList": [], "nextPage": True}):
+            out2 = gd.seller_items("900001", page=999)
+        self.assertEqual(out2["page"], 50)
+        self.assertFalse(out2["has_more"])
+
+    def test_suggest_le_campo_suggest(self):
+        resp = {"items": [{"suggest": "iphone15", "bucketNum": 30}, {"suggest": "iphone 15 pro"}]}
+        with mock.patch.object(gd, "_api_data", return_value=resp):
+            out = gd.suggest("iphone")
+        self.assertEqual([x["text"] for x in out], ["iphone15", "iphone 15 pro"])
+
+    def test_extrair_seller_id(self):
+        self.assertEqual(server._extrair_seller_id("2221403668794"), "2221403668794")
+        self.assertEqual(server._extrair_seller_id("https://www.goofish.com/personal?userId=2221403668794&x=1"), "2221403668794")
+        self.assertEqual(server._extrair_seller_id("https://www.goofish.com/person?userId=123456"), "123456")
+        self.assertEqual(server._extrair_seller_id("texto qualquer"), "")
+        # link de anuncio resolve o vendedor pelo detalhe publico
+        with mock.patch.object(server.gd, "detail_public", return_value={"seller_id": "777777"}):
+            self.assertEqual(server._extrair_seller_id("https://www.goofish.com/item?id=1110592704368"), "777777")
+
+    def test_do_seller_anonimo(self):
+        resp = {
+            "cardList": [self._card("201", "Notebook usado", 1500)],
+            "nextPage": True,
+            "itemGroupList": [{"groupId": 9, "groupName": "全部", "itemNumber": 1, "defaultGroup": True}],
+        }
+        with mock.patch.object(server.gd, "seller_profile", return_value=self._perfil()), mock.patch.object(
+            server.gd, "seller_items", return_value={
+                "itens": [gd._parse_card(resp["cardList"][0], None)],
+                "has_more": True, "groups": [{"group_id": 9, "group_name": "全部", "item_count": 1, "default": True}],
+                "total": 120, "page": 1,
+            },
+        ) as msi, mock.patch.object(server, "get_rate", return_value=COTACAO):
+            obj, st = server.do_seller({"id": ["900001"], "page": ["1"]})
+        self.assertEqual(st, 200)
+        self.assertEqual(obj["seller"]["nick"], "Loja Teste")
+        self.assertEqual(obj["itens"][0]["id"], "201")
+        self.assertEqual(obj["itens"][0]["seller_id"], "900001")
+        self.assertTrue(obj["login_required"] is False)
+        self.assertEqual(obj["fonte"], "goofish")
+        self.assertFalse(obj["catalogo"]["importado"])
+        self.assertEqual(msi.call_args.kwargs["seller"]["nick"], "Loja Teste")
+
+    def test_import_sync_catalogo_busca_remove(self):
+        pages = {
+            1: {"itens": [gd._parse_card(self._card("301", "Sony 相机 A7", 5200), None),
+                          gd._parse_card(self._card("302", "Sony 镜头 50mm", 1200), None)],
+                "has_more": True, "groups": [], "total": 80, "page": 1},
+            2: {"itens": [gd._parse_card(self._card("303", "Canon 相机 R6", 8000), None)],
+                "has_more": False, "groups": [], "total": 80, "page": 2},
+        }
+
+        def fake_items(uid, page=1, **kw):
+            itens = pages.get(page, {"itens": [], "has_more": False, "groups": [], "total": 80, "page": page})["itens"]
+            for it in itens:
+                it["seller_id"] = uid
+                it["loja"] = "Loja Teste"
+            return {**pages.get(page, {"has_more": False, "groups": [], "total": 80, "page": page}),
+                    "itens": [dict(x) for x in itens]}
+
+        with mock.patch.object(server.gd, "seller_profile", return_value=self._perfil()), mock.patch.object(
+            server.gd, "seller_items", side_effect=fake_items
+        ), mock.patch.object(server, "get_rate", return_value=COTACAO), mock.patch.object(
+            server.compra, "cotacao", return_value=COTACAO
+        ):
+            obj, st = server.do_catalog_import({"texto": "https://www.goofish.com/personal?userId=900001", "pages": 1})
+            self.assertEqual(st, 200)
+            self.assertTrue(obj["ok"])
+            self.assertEqual(obj["adicionados"][0]["seller_id"], "900001")
+            self.assertEqual(obj["adicionados"][0]["added"], 2)
+
+            ls, st = server.do_catalog_sellers()
+            self.assertEqual(ls["total_vendedores"], 1)
+            self.assertEqual(ls["total_itens"], 2)
+            self.assertEqual(ls["vendedores"][0]["cached_items"], 2)
+
+            sr, st = server.do_seller_sync({"id": "900001", "pages": 2})
+            self.assertEqual(st, 200)
+            self.assertTrue(sr["ok"])
+            self.assertEqual(sr["resultado"]["adicionados"], 1)
+            self.assertEqual(sr["catalogo"]["itens_no_catalogo"], 3)
+            self.assertFalse(sr["resultado"]["has_more"])
+
+            cs, st = server.do_catalog_search({"q": ["sony"]})
+            self.assertEqual(st, 200)
+            self.assertEqual(cs["total"], 2)
+            self.assertTrue(all("sony" in (x["titulo"] + " " + x.get("descricao", "")).lower() for x in cs["itens"]))
+            cs2, _ = server.do_catalog_search({"q": ["相机"], "min": ["2000"]})
+            self.assertEqual([x["id"] for x in cs2["itens"]][0], "303")
+            cs3, _ = server.do_catalog_search({"seller": ["900001"], "sort": ["price"]})
+            self.assertEqual([x["id"] for x in cs3["itens"]], ["302", "301", "303"])
+
+            rm, st = server.do_catalog_remove({"id": "900001"})
+            self.assertEqual(st, 200)
+            self.assertEqual(rm["itens_removidos"], 3)
+            ls2, _ = server.do_catalog_sellers()
+            self.assertEqual(ls2["total_vendedores"], 0)
+
+    def test_import_entrada_invalida(self):
+        with mock.patch.object(server.gd, "seller_profile", return_value=self._perfil()), mock.patch.object(
+            server.gd, "seller_items", return_value={"itens": [], "has_more": False, "groups": [], "page": 1}
+        ), mock.patch.object(server, "get_rate", return_value=COTACAO):
+            obj, st = server.do_catalog_import({"texto": "texto-sem-id"})
+        self.assertEqual(st, 200)
+        self.assertFalse(obj["ok"])
+        self.assertEqual(len(obj["erros"]), 1)
+        obj2, st2 = server.do_catalog_import({})
+        self.assertEqual(st2, 400)
 
 
 if __name__ == "__main__":

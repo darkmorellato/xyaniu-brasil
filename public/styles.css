@@ -496,5 +496,98 @@ mark { background: #fff3a3; color: inherit; }
 .img-preview { max-width: 220px; max-height: 220px; border-radius: 12px; object-fit: contain; background: var(--soft); }
 .img-search-btn { border: 0; background: transparent; font-size: 17px; padding: 4px 6px; cursor: pointer; border-radius: 50%; }
 .img-search-btn:hover { background: var(--soft); }
+.inline-form { display: flex; flex-direction: column; gap: 10px; }
+.inline-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; font-weight: 700; color: #444; }
+.inline-form input, .inline-form select { border: 1.5px solid var(--line); border-radius: 10px; padding: 8px 10px; font-size: 13px; background: #fff; }
+.inline-form input:focus, .inline-form select:focus { border-color: var(--yellow-hover); outline: 0; }
+.confirm-bar { margin-top: 8px; padding: 10px 12px; border: 1px solid #ffd591; background: #fffbe6; border-radius: 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
 .toast { bottom: 78px; }
 @media (display-mode: standalone) { .header { padding-top: env(safe-area-inset-top); } }
+
+/* ---------- Vendedores do Goofish / catálogo local ---------- */
+#sellers-view { padding: 16px 14px 18px; }
+#sellers-view .result-head { padding: 0 4px; }
+.seller-import-box {
+  background: var(--soft);
+  border-radius: 14px;
+  padding: 12px;
+  margin-bottom: 12px;
+}
+.seller-import-box textarea {
+  width: 100%;
+  resize: vertical;
+  border: 1.5px solid #ddd;
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: #fff;
+  margin-bottom: 8px;
+}
+.seller-import-row { justify-content: flex-start; gap: 10px; }
+.seller-import-row .hint { flex: 1 1 260px; }
+.catalog-search {
+  border: 1.5px solid var(--line);
+  border-radius: 14px;
+  padding: 10px;
+  margin-bottom: 12px;
+}
+.catalog-search form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.catalog-search input[type="text"] {
+  flex: 1 1 260px;
+  min-width: 180px;
+  height: 34px;
+  border: 1.5px solid #ddd;
+  border-radius: 10px;
+  padding: 0 10px;
+}
+.catalog-search input[type="number"] {
+  width: 84px;
+  height: 34px;
+  border: 1.5px solid #ddd;
+  border-radius: 10px;
+  padding: 0 8px;
+}
+.catalog-search select {
+  height: 34px;
+  border: 1.5px solid #ddd;
+  border-radius: 10px;
+  padding: 0 8px;
+  background: #fff;
+}
+#catalog-status { margin-top: 6px; min-height: 16px; }
+.sellers-list { display: grid; gap: 8px; margin-bottom: 14px; }
+.seller-empty { background: var(--soft); border-radius: 14px; padding: 16px; margin: 0; }
+.seller-card, .seller-detail-card {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  border: 1.5px solid var(--line);
+  border-radius: 14px;
+  padding: 10px;
+  background: #fff;
+}
+.seller-card.active { border-color: var(--ink); box-shadow: 0 0 0 2px var(--yellow); }
+.seller-card-avatar { flex: 0 0 52px; width: 52px; height: 52px; border-radius: 50%; overflow: hidden; background: var(--soft); display: grid; place-items: center; }
+.seller-card-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.seller-card-avatar .avatar { font-size: 20px; font-weight: 800; }
+.seller-card-main { flex: 1; min-width: 0; }
+.seller-card-title { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 4px; }
+.seller-card-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; max-width: 360px; }
+.seller-card-actions .btn.danger { color: #a61b00; }
+.seller-detail-card { background: var(--soft); margin-bottom: 10px; }
+.seller-detail-name { margin: 0 0 4px; font-size: 18px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.seller-detail-actions { margin-top: 8px; }
+.seller-section-title { margin: 12px 4px 8px; font-size: 16px; }
+.seller-groups { margin: 4px 4px 10px; justify-content: flex-start; }
+.seller-groups .chip { height: 28px; font-size: 12px; padding: 0 10px; }
+.seller-actions { margin-bottom: 8px; }
+@media (max-width: 760px) {
+  .seller-card, .seller-detail-card { flex-wrap: wrap; }
+  .seller-card-actions { max-width: none; justify-content: flex-start; }
+  .catalog-search input[type="number"] { width: 74px; }
+}
+#seller-detail { scroll-margin-top: 100px; }

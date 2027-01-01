@@ -61,6 +61,16 @@
     usar_original: false,
   });
 
+  const sellerState = {
+    sellers: [],
+    meta: { vendedores: 0, itens: 0 },
+    currentId: "",
+    current: null, // { seller, itens, page, has_more, groups, grupo, grupo_nome, catalogo, total }
+    loadingSeller: false,
+    catalog: { items: [], page: 1, total: 0, hasMore: false, q: "", seller: "", min: "", max: "", sort: "relevance", loading: false, shown: false },
+    pendingSeller: "",
+  };
+
   const state = {
     view: "home",
     tab: "feed",
@@ -97,6 +107,7 @@
     body: $("#modal-body"), toast: $("#toast"), notice: $("#notice"),
     min: $("#min"), max: $("#max"), count: $("#list-count"), rateNote: $("#rate-note"),
     pageSize: $("#page-size"), autoTranslate: $("#auto-translate"), pagination: $("#pagination"),
+    feedsPanel: $("#feeds-panel"), sellersView: $("#sellers-view"), sellersCount: $("#sellers-count"),
   };
 
   /* ---------- utilitarios ---------- */
@@ -230,10 +241,10 @@
   function trGet(text, de = "zh-CN", para = "pt") {
     return trStore()[trKey(text, de, para)] || null;
   }
-  function trSet(text, value, de = "zh-CN", para = "pt") {
+  function trSet(text, value, de = "zh-CN", para = "pt", persist = true) {
     if (!value) return;
     trStore()[trKey(text, de, para)] = value;
-    trSaveStore();
+    if (persist) trSaveStore();
   }
 
   async function translateBatch(texts, de = "zh-CN", para = "pt") {
@@ -269,15 +280,20 @@
           }
         })
       );
+      let dirty = false;
       for (const { chunk, data, ok } of respostas) {
         if (!ok) continue;
         (data.traducoes || []).forEach((tr, j) => {
           const m = chunk[j];
           if (!m) return;
           out[m.i] = tr || m.t;
-          if (tr) trSet(m.t, tr, de, para);
+          if (tr && tr !== m.t) {
+            trSet(m.t, tr, de, para, false);
+            dirty = true;
+          }
         });
       }
+      if (dirty) trSaveStore();
     }
     return out;
   }
@@ -563,7 +579,7 @@
   function estLandedBrl(it, preco) {
     if (!state.cnyBrl || !preco || preco <= 0) return null;
     const d = calcDefaults();
-    return landedCost({ price: preco, china: it.frete_gratis ? 0 : d.china, taxa: d.taxa, intl: d.intl, icms: d.icms }, state.cnyBrl);
+    return landedCost({ price: preco, china: it.frete_gratis ? 0 : d.china, taxa: d.taxa, intl: d.intl, spread: d.spread, icms: d.icms, regime: d.regime }, state.cnyBrl);
   }
 
   function calcMedianas(items) {
@@ -588,8 +604,8 @@
     return { geral: med(geral), novos: med(novos), usados: med(usados) };
   }
 
-  function scoreCompra(it) {
-    const preco = precoExibicao(it);
+  function scoreCompra(it, precoOverride = null, useMedian = true) {
+    const preco = precoOverride != null ? Number(precoOverride) : precoExibicao(it);
     const al = it.alertas || [];
     const ds = new Set(it.destaques || []);
     const sub = it.sub_condicao || "";
@@ -600,11 +616,13 @@
     let score = 50;
     const motivos = [];
     let delta = null;
-    const medRef = (sub === "lacrado" || sub === "novo" || (nota != null && nota >= 100))
-      ? (medianas.novos || medianas.geral)
-      : (sub === "usado" || (nota != null && nota < 100))
-        ? (medianas.usados || medianas.geral)
-        : medianas.geral;
+    const medRef = useMedian
+      ? ((sub === "lacrado" || sub === "novo" || (nota != null && nota >= 100))
+        ? (medianas.novos || medianas.geral)
+        : (sub === "usado" || (nota != null && nota < 100))
+          ? (medianas.usados || medianas.geral)
+          : medianas.geral)
+      : 0;
     if (medRef > 0 && preco > 1) {
       const ratio = preco / medRef;
       delta = Math.round((ratio - 1) * 100);
@@ -665,10 +683,11 @@
     return `<div class="card-landed" title="${esc(tip)}"><span>≈ <b>${brl(r.total)}</b> no BR</span>${cmp}</div>`;
   }
 
-  function buyScoreBoxHtml(it) {
-    const c = it.compra || scoreCompra(it);
+  function buyScoreBoxHtml(it, precoOverride = null, useMedian = true) {
+    const preco = precoOverride != null ? Number(precoOverride) : precoExibicao(it);
+    const c = precoOverride != null ? scoreCompra(it, preco, useMedian) : (it.compra || scoreCompra(it, preco, useMedian));
     if (!c || c.score == null) return "";
-    const r = estLandedBrl(it, it.preco_cny);
+    const r = estLandedBrl(it, preco);
     const econ = r && brPrice > 0
       ? ` · ${brPrice >= r.total ? `economia estimada de <b>${brl(brPrice - r.total)}</b>` : `<b>${brl(r.total - brPrice)}</b> acima do preço BR`}`
       : "";
@@ -713,7 +732,16 @@
     const preco = precoExibicao(it);
     const temPreco = it.preco_cny != null || preco > 0;
     const cap = state.filters.capacidade;
-    const dealPct = medianPrice && preco > 0 && preco < medianPrice * 0.85 ? Math.round((1 - preco / medianPrice) * 100) : 0;
+    const sub = it.sub_condicao || "";
+    const nota = it.nota_condicao;
+    const medRef = (sub === "lacrado" || sub === "novo" || (nota != null && nota >= 100))
+      ? (medianas.novos || medianas.geral)
+      : (sub === "usado" || (nota != null && nota < 100))
+        ? (medianas.usados || medianas.geral)
+        : medianPrice;
+    const alertasCard = it.alertas || [];
+    const suspeito = alertasCard.some((a) => a.nivel === "nao_venda" || a.nivel === "grave" || a.id === "sinal" || a.id === "barato");
+    const dealPct = !suspeito && medRef && preco >= medRef * 0.5 && preco < medRef * 0.85 ? Math.round((1 - preco / medRef) * 100) : 0;
     return `
       <article class="card" data-act="open" data-id="${esc(it.id)}" tabindex="0">
         <div class="card-media">
@@ -758,9 +786,11 @@
 
   /* ---------- navegacao ---------- */
   function urlFor() {
+    if (state.view === "sellers") return `${location.pathname}?vendedores=1${sellerState.currentId ? `&vendedor=${encodeURIComponent(sellerState.currentId)}` : ""}`;
     if (state.view !== "search") return location.pathname;
     const f = state.filters;
     const p = new URLSearchParams({ q: state.query });
+    if (state.page > 1) p.set("page", state.page);
     if (state.pageSize !== 24) p.set("limite", state.pageSize);
     if (f.sort !== "relevance") p.set("sort", f.sort);
     if (f.published) p.set("publicado", f.published);
@@ -797,24 +827,509 @@
     const lim = Number(p.get("limite"));
     if (PAGE_SIZES.includes(lim)) state.pageSize = lim;
     if (els.pageSize) els.pageSize.value = String(state.pageSize);
+    state.page = Math.max(1, Number(p.get("page")) || 1);
     state.query = (p.get("q") || "").trim();
     state.filters = f;
-    state.view = state.query ? "search" : "home";
+    const vend = (p.get("vendedor") || "").trim();
+    if (p.get("vendedores") === "1" || vend) {
+      state.view = "sellers";
+      sellerState.pendingSeller = vend;
+    } else {
+      state.view = state.query ? "search" : "home";
+    }
   }
 
   function render() {
     const searching = state.view === "search";
-    els.home.hidden = searching;
+    const selling = state.view === "sellers";
+    els.home.hidden = searching || selling;
+    if (els.feedsPanel) els.feedsPanel.hidden = selling;
+    if (els.sellersView) els.sellersView.hidden = !selling;
     els.tabs.hidden = searching;
     els.filters.hidden = !searching;
     els.q.value = searching ? state.query : "";
-    document.title = searching ? `${state.query} · 闲鱼 BR` : "闲鱼 BR · Compre na China pelo Brasil";
+    document.title = selling ? "Vendedores · 闲鱼 BR" : searching ? `${state.query} · 闲鱼 BR` : "闲鱼 BR · Compre na China pelo Brasil";
     closeSuggest();
+    if (selling) {
+      if (sellerState.pendingSeller) {
+        const sid = sellerState.pendingSeller;
+        sellerState.pendingSeller = "";
+        loadSeller(sid, 1);
+      } else if (sellerState.currentId) {
+        loadSeller(sellerState.currentId, 1);
+      }
+      renderSellersView();
+      loadCatalogSellers();
+      return;
+    }
     if (searching) {
       syncFilters();
-      search(true);
+      search(false, { keepPage: true });
     } else {
       loadTab(state.tab);
+    }
+  }
+
+  function openSellersView(sellerId = "") {
+    state.view = "sellers";
+    state.query = "";
+    sellerState.currentId = sellerId || "";
+    if (sellerId) sellerState.pendingSeller = sellerId;
+    history.pushState(null, "", urlFor());
+    closeModal();
+    window.scrollTo(0, 0);
+    render();
+  }
+
+  function sellerTrustScoreHtml(prof) {
+    const vi = prof && prof.vendedor_info;
+    const cf = vi && vi.confiabilidade;
+    if (!cf || cf.score == null) return "";
+    const tip = [cf.rotulo + ` (${cf.score}/100)`, ...(cf.motivos || [])].join(" · ");
+    return `<span class="trust-pill trust-${esc(cf.nivel || "desconhecido")}" title="${esc(tip)}">🛡 ${esc(cf.rotulo)} · ${cf.score}/100</span>`;
+  }
+
+  function sellerStatsHtml(prof) {
+    const bits = [];
+    if (prof.items_total != null) bits.push(`<b>${esc(prof.items_total)}</b> anúncios`);
+    if (prof.followers != null) bits.push(`<b>${esc(prof.followers)}</b> seguidores`);
+    if (prof.praise_pct != null) bits.push(`<b>${esc(prof.praise_pct)}%</b> positivo`);
+    if (prof.reviews != null) bits.push(`<b>${esc(prof.reviews)}</b> avaliações`);
+    if (prof.level) bits.push(`nível <b>${esc(prof.level)}</b>`);
+    return bits.length ? `<div class="seller-trust-stats">${bits.map((b) => `<span>${b}</span>`).join("")}</div>` : "";
+  }
+
+  function renderSellersView() {
+    if (!els.sellersView) return;
+    const meta = sellerState.meta || {};
+    const metaEl = $("#sellers-meta");
+    if (metaEl) {
+      metaEl.textContent = `${meta.vendedores || 0} vendedor(es) importado(s) · ${meta.itens || 0} anúncio(s) no catálogo local`;
+    }
+    if (els.sellersCount) {
+      const n = Number(meta.vendedores || 0);
+      els.sellersCount.hidden = !n;
+      els.sellersCount.textContent = String(n);
+    }
+    const list = $("#sellers-list");
+    if (list) {
+      const sellers = sellerState.sellers || [];
+      if (!sellers.length) {
+        list.innerHTML = `<p class="hint seller-empty">Nenhum vendedor importado ainda. Cole acima um link <code>goofish.com/personal?userId=…</code> (ou o link de um anúncio) para carregar o perfil e os anúncios direto do Goofish — funciona sem conta. Você também pode abrir qualquer anúncio e usar “Ver catálogo do vendedor”.</p>`;
+      } else {
+        list.innerHTML = sellers
+          .map((s) => {
+            const sync = s.sync || {};
+            const cached = s.cached_items != null ? s.cached_items : (sync.items_cached || 0);
+            const pages = sync.pages_synced || 0;
+            const ativo = sellerState.currentId === String(s.seller_id);
+            return `<div class="seller-card${ativo ? " active" : ""}" data-seller-id="${esc(s.seller_id)}">
+              <div class="seller-card-avatar">${
+                s.avatar ? `<img src="${esc(imgUrl(s.avatar, 120))}" alt="" loading="lazy" />` : `<span class="avatar">${esc((s.nick || "?").slice(0, 1).toUpperCase())}</span>`
+              }</div>
+              <div class="seller-card-main">
+                <div class="seller-card-title"><b>${esc(s.nick || "Vendedor " + s.seller_id)}</b> ${sellerTrustScoreHtml(s)}</div>
+                ${sellerStatsHtml(s)}
+                <div class="hint">Catálogo local: <b>${cached}</b> anúncio(s) · ${pages}/50 páginas sincronizadas${s.bio ? ` · ${esc(String(s.bio).slice(0, 100))}` : ""}</div>
+              </div>
+              <div class="seller-card-actions">
+                <button type="button" class="btn btn-yellow btn-sm" data-seller-view="${esc(s.seller_id)}">Ver anúncios</button>
+                <button type="button" class="btn btn-soft btn-sm" data-seller-sync="${esc(s.seller_id)}" data-pages="5">＋ Sincronizar 100</button>
+                <a class="btn btn-soft btn-sm" href="${esc(s.url_goofish || "https://www.goofish.com/personal?userId=" + encodeURIComponent(s.seller_id))}" target="_blank" rel="noopener">Goofish ↗</a>
+                <button type="button" class="btn btn-soft btn-sm danger" data-seller-remove="${esc(s.seller_id)}" title="Remover do catálogo local">Remover</button>
+              </div>
+            </div>`;
+          })
+          .join("");
+      }
+    }
+    const sel = $("#catalog-seller");
+    if (sel) {
+      const cur = sel.value;
+      sel.innerHTML =
+        `<option value="">Todos os vendedores</option>` +
+        (sellerState.sellers || [])
+          .map((s) => `<option value="${esc(s.seller_id)}">${esc(s.nick || s.seller_id)}</option>`)
+          .join("");
+      sel.value = (sellerState.sellers || []).some((s) => String(s.seller_id) === cur) ? cur : sellerState.catalog.seller || "";
+    }
+    const cq = $("#catalog-q");
+    if (cq && document.activeElement !== cq) cq.value = sellerState.catalog.q || "";
+    const cmin = $("#catalog-min");
+    if (cmin && document.activeElement !== cmin) cmin.value = sellerState.catalog.min || "";
+    const cmax = $("#catalog-max");
+    if (cmax && document.activeElement !== cmax) cmax.value = sellerState.catalog.max || "";
+    const csort = $("#catalog-sort");
+    if (csort) csort.value = sellerState.catalog.sort || "relevance";
+    renderCatalogResults();
+    renderSellerDetail();
+  }
+
+  function setCardMedians(items) {
+    medianas = calcMedianas(items);
+    medianPrice = medianas.geral;
+  }
+
+  function renderCatalogResults() {
+    const box = $("#catalog-results");
+    const grid = $("#catalog-grid");
+    const status = $("#catalog-status");
+    const more = $("#catalog-more");
+    const cat = sellerState.catalog;
+    if (!box || !grid) return;
+    if (status) {
+      if (!sellerState.meta || !sellerState.meta.itens) status.textContent = "";
+      else if (cat.loading) status.textContent = "Buscando no catálogo local…";
+      else if (cat.shown) status.textContent = `${cat.total} anúncio(s) encontrado(s) no catálogo local${cat.q ? ` para “${cat.q}”` : ""}.`;
+      else status.textContent = `${sellerState.meta.itens} anúncio(s) no catálogo local. Use a busca acima para filtrar.`;
+    }
+    if (!cat.shown || (!cat.items.length && !cat.loading)) {
+      if (cat.shown && !cat.loading && !cat.items.length) {
+        grid.innerHTML = "";
+        box.hidden = !sellerState.meta || !sellerState.meta.itens;
+        if (more) more.hidden = true;
+        if (status) status.textContent = cat.q ? `Nenhum anúncio do catálogo local corresponde a “${cat.q}”.` : status.textContent;
+      } else if (!cat.shown) {
+        box.hidden = true;
+      }
+      return;
+    }
+    box.hidden = false;
+    if (cat.loading && !cat.items.length) {
+      grid.innerHTML = skeletons(8);
+      if (more) more.hidden = true;
+      return;
+    }
+    setCardMedians(cat.items);
+    grid.innerHTML = cat.items.map(cardHtml).join("");
+    translateCards(grid);
+    if (more) more.hidden = !cat.hasMore;
+  }
+
+  function renderSellerDetail() {
+    const detail = $("#seller-detail");
+    const head = $("#seller-detail-head");
+    const groups = $("#seller-groups");
+    const grid = $("#seller-grid");
+    const status = $("#seller-detail-status");
+    const more = $("#seller-load-more");
+    const cur = sellerState.current;
+    if (!detail) return;
+    if (!cur && !sellerState.loadingSeller) {
+      detail.hidden = true;
+      return;
+    }
+    detail.hidden = false;
+    if (!cur) {
+      if (head) head.innerHTML = `<h3 class="seller-section-title">Carregando vendedor…</h3>`;
+      if (grid) grid.innerHTML = skeletons(8);
+      if (more) more.hidden = true;
+      if (status) status.hidden = true;
+      return;
+    }
+    const s = cur.seller || {};
+    const cat = cur.catalogo || {};
+    if (head) {
+      head.innerHTML = `<div class="seller-detail-card">
+        <div class="seller-card-avatar">${
+          s.avatar ? `<img src="${esc(imgUrl(s.avatar, 160))}" alt="" loading="lazy" />` : `<span class="avatar">${esc((s.nick || "?").slice(0, 1).toUpperCase())}</span>`
+        }</div>
+        <div class="seller-card-main">
+          <h2 class="seller-detail-name">${esc(s.nick || "Vendedor " + s.seller_id)} ${sellerTrustScoreHtml(s)}</h2>
+          ${sellerStatsHtml(s)}
+          ${s.bio ? `<p class="hint">${esc(s.bio)}</p>` : ""}
+          <div class="hint">${
+            cat.importado
+              ? `No catálogo local: <b>${cat.itens_no_catalogo || 0}</b> anúncio(s) · ${cat.paginas_sincronizadas || 0}/50 páginas`
+              : "Ainda não importado para o catálogo local (a lista ao vivo funciona sem importar)."
+          }</div>
+          <div class="row seller-detail-actions">
+            <button type="button" class="btn btn-yellow btn-sm" data-seller-sync="${esc(s.seller_id)}" data-pages="5">＋ Sincronizar 100 anúncios p/ catálogo</button>
+            <button type="button" class="btn btn-soft btn-sm" data-seller-sync="${esc(s.seller_id)}" data-pages="10" data-reset="1">↻ Sincronizar 200 (recomeçar)</button>
+            ${s.url_goofish ? `<a class="btn btn-soft btn-sm" href="${esc(s.url_goofish)}" target="_blank" rel="noopener">Abrir no Goofish ↗</a>` : ""}
+            <button type="button" class="btn btn-soft btn-sm" data-seller-close>Fechar vendedor</button>
+          </div>
+        </div>
+      </div>`;
+    }
+    if (groups) {
+      const gs = cur.groups || [];
+      groups.innerHTML =
+        gs.length > 1
+          ? `<span class="hint">Grupos do vendedor:</span><button type="button" class="chip${!cur.grupo ? " active" : ""}" data-seller-group="" data-seller-group-name="">Todos</button>` +
+            gs
+              .map(
+                (g) =>
+                  `<button type="button" class="chip${String(cur.grupo || "") === String(g.group_id) ? " active" : ""}" data-seller-group="${esc(g.group_id)}" data-seller-group-name="${esc(g.group_name || "")}">${esc(g.group_name || g.group_id)}${g.item_count != null ? ` (${esc(g.item_count)})` : ""}</button>`
+              )
+              .join("")
+          : "";
+    }
+    const itens = cur.itens || [];
+    setCardMedians(itens);
+    if (grid) {
+      grid.innerHTML = itens.length ? itens.map(cardHtml).join("") : "";
+      if (itens.length) translateCards(grid);
+    }
+    if (status) {
+      if (cur.error) {
+        status.hidden = false;
+        status.className = "status error";
+        status.innerHTML = esc(cur.error);
+      } else if (!itens.length && !sellerState.loadingSeller) {
+        status.hidden = false;
+        status.className = "status empty";
+        status.textContent = "Nenhum anúncio encontrado neste vendedor/grupo.";
+      } else {
+        status.hidden = true;
+      }
+    }
+    if (more) {
+      more.hidden = !cur.has_more || sellerState.loadingSeller;
+      more.disabled = !!sellerState.loadingSeller;
+      more.textContent = sellerState.loadingSeller ? "Carregando…" : `Carregar mais anúncios do vendedor (página ${Number(cur.page || 1) + 1} de 50)`;
+    }
+  }
+
+  async function loadCatalogSellers() {
+    try {
+      const data = await api("/api/catalog/sellers");
+      sellerState.sellers = data.vendedores || [];
+      sellerState.meta = { vendedores: data.total_vendedores || 0, itens: data.total_itens || 0 };
+      if (els.sellersCount) {
+        els.sellersCount.hidden = !sellerState.meta.vendedores;
+        els.sellersCount.textContent = String(sellerState.meta.vendedores);
+      }
+      renderSellersView();
+      if (sellerState.meta.itens && !sellerState.catalog.shown && !sellerState.currentId) {
+        searchCatalog(1, true);
+      }
+      return data;
+    } catch (e) {
+      const list = $("#sellers-list");
+      if (list) list.innerHTML = `<p class="hint">Não foi possível carregar o catálogo de vendedores: ${esc(e.message)}</p>`;
+      return null;
+    }
+  }
+
+  async function loadSeller(id, page = 1, opts = {}) {
+    if (!id) return;
+    sellerState.currentId = String(id);
+    if (opts.grupo !== undefined) sellerState.currentGroup = { id: opts.grupo || "", nome: opts.grupoNome || "" };
+    else if (page === 1) sellerState.currentGroup = { id: "", nome: "" };
+    sellerState.loadingSeller = true;
+    if (page === 1) {
+      sellerState.current = null;
+    } else if (sellerState.current) {
+      sellerState.current.loadingMore = true;
+    }
+    renderSellerDetail();
+    renderSellersListActive();
+    const g = sellerState.currentGroup || { id: "", nome: "" };
+    try {
+      const params = { id: sellerState.currentId, page: String(page) };
+      if (g.id) {
+        params.grupo = g.id;
+        if (g.nome) params.grupo_nome = g.nome;
+      }
+      const data = await api("/api/seller", params);
+      const itens = remember(data.itens || []);
+      const prev = page > 1 && sellerState.current ? sellerState.current.itens || [] : [];
+      const seen = new Set(prev.map((x) => String(x.id)));
+      const merged = [...prev, ...itens.filter((x) => !seen.has(String(x.id)))];
+      sellerState.current = {
+        seller: data.seller || {},
+        itens: merged,
+        page: data.page || page,
+        has_more: !!data.has_more,
+        groups: data.groups || [],
+        grupo: g.id || "",
+        grupo_nome: g.nome || "",
+        catalogo: data.catalogo || {},
+        total: data.total,
+        error: "",
+      };
+      sellerState.loadingSeller = false;
+      // garante que o vendedor apareca na lista mesmo antes de importar
+      if (!(sellerState.sellers || []).some((s) => String(s.seller_id) === String(sellerState.currentId))) {
+        sellerState.sellers = [
+          { ...(data.seller || {}), seller_id: data.seller.seller_id, cached_items: 0, sync: {} },
+          ...(sellerState.sellers || []),
+        ];
+      }
+      renderSellersView();
+      const detailEl = $("#seller-detail");
+      if (detailEl && page === 1 && !opts.grupo) detailEl.scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (e) {
+      sellerState.loadingSeller = false;
+      if (page > 1 && sellerState.current) {
+        sellerState.current.error = e.message;
+      } else {
+        sellerState.current = { seller: { seller_id: sellerState.currentId, nick: "Vendedor " + sellerState.currentId }, itens: [], page: 1, has_more: false, groups: [], error: e.message, catalogo: {} };
+      }
+      renderSellersView();
+    }
+  }
+
+  function renderSellersListActive() {
+    $$("#sellers-list .seller-card").forEach((c) => c.classList.toggle("active", String(c.dataset.sellerId) === String(sellerState.currentId)));
+  }
+
+  async function searchCatalog(page = 1, reset = false) {
+    const cat = sellerState.catalog;
+    if (reset) {
+      cat.q = ($("#catalog-q")?.value || "").trim();
+      cat.min = ($("#catalog-min")?.value || "").trim();
+      cat.max = ($("#catalog-max")?.value || "").trim();
+      cat.sort = $("#catalog-sort")?.value || "relevance";
+      cat.seller = $("#catalog-seller")?.value || "";
+      cat.page = 1;
+      cat.items = [];
+    }
+    cat.loading = true;
+    cat.shown = true;
+    renderCatalogResults();
+    try {
+      const params = { page: String(page), limit: "24", sort: cat.sort };
+      if (cat.q) params.q = cat.q;
+      if (cat.min) params.min = cat.min;
+      if (cat.max) params.max = cat.max;
+      if (cat.seller) params.seller = cat.seller;
+      const data = await api("/api/catalog/search", params);
+      const itens = remember(data.itens || []);
+      cat.page = data.page || page;
+      cat.total = data.total || 0;
+      cat.hasMore = !!data.has_more;
+      cat.items = page > 1 ? [...cat.items, ...itens] : itens;
+      sellerState.meta = {
+        vendedores: data.catalogo?.vendedores ?? sellerState.meta.vendedores,
+        itens: data.catalogo?.itens ?? sellerState.meta.itens,
+      };
+      cat.loading = false;
+      if (els.sellersCount) {
+        els.sellersCount.hidden = !sellerState.meta.vendedores;
+        els.sellersCount.textContent = String(sellerState.meta.vendedores);
+      }
+      const metaEl = $("#sellers-meta");
+      if (metaEl) metaEl.textContent = `${sellerState.meta.vendedores || 0} vendedor(es) importado(s) · ${sellerState.meta.itens || 0} anúncio(s) no catálogo local`;
+      renderCatalogResults();
+    } catch (e) {
+      cat.loading = false;
+      const status = $("#catalog-status");
+      if (status) status.textContent = `Erro ao buscar no catálogo: ${e.message}`;
+      renderCatalogResults();
+    }
+  }
+
+  async function importSellersFromForm() {
+    const input = $("#seller-import-input");
+    const texto = (input?.value || "").trim();
+    if (!texto) return toast("Cole o link ou o id de um vendedor");
+    const pages = Number($("#seller-import-pages")?.value || 1) || 1;
+    const btn = $("#seller-import-form button[type=submit]");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Importando…";
+    }
+    try {
+      const res = await fetch("/api/catalog/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ texto, pages }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      const add = (data.adicionados || []).length;
+      const errs = data.erros || [];
+      if (add) {
+        if (input) input.value = "";
+        toast(`${add} vendedor(es) adicionado(s)${errs.length ? ` · ${errs.length} erro(s)` : ""}`);
+        await loadCatalogSellers();
+        if (sellerState.catalog.shown) searchCatalog(1, true);
+        const first = (data.adicionados || [])[0];
+        if (first && add === 1 && !sellerState.currentId) loadSeller(first.seller_id, 1);
+      } else {
+        toast(errs.length ? `Não foi possível: ${errs[0].erro}` : "Nenhum vendedor adicionado");
+      }
+    } catch (e) {
+      toast(`Erro ao importar vendedor: ${e.message}`);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "＋ Adicionar vendedor";
+      }
+    }
+  }
+
+  async function syncSeller(id, pages = 5, reset = false) {
+    if (!id) return;
+    toast(`Sincronizando ${pages * 20} anúncios do vendedor…`);
+    $$(`[data-seller-sync="${CSS.escape(String(id))}"]`).forEach((b) => {
+      b.disabled = true;
+    });
+    try {
+      const res = await fetch("/api/seller/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: String(id), pages, reset: !!reset }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      const r = data.resultado || {};
+      if (r.erro) toast(`Sincronizado ${r.adicionados || 0} novo(s), mas o Goofish respondeu: ${String(r.erro).slice(0, 80)}`);
+      else toast(`Catálogo atualizado: +${r.adicionados || 0} novo(s) · ${data.catalogo?.itens_no_catalogo ?? "?"} no total`);
+      if (sellerState.currentId === String(id)) loadSeller(id, 1);
+      await loadCatalogSellers();
+      if (sellerState.catalog.shown) searchCatalog(1, true);
+    } catch (e) {
+      toast(`Erro ao sincronizar: ${e.message}`);
+    } finally {
+      $$(`[data-seller-sync="${CSS.escape(String(id))}"]`).forEach((b) => {
+        b.disabled = false;
+      });
+    }
+  }
+
+  async function removeSeller(id) {
+    if (!id) return;
+    if (!confirm("Remover este vendedor e os anúncios dele do catálogo local?")) return;
+    try {
+      const res = await fetch("/api/catalog/remove", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: String(id) }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      if (sellerState.currentId === String(id)) {
+        sellerState.currentId = "";
+        sellerState.current = null;
+      }
+      toast("Vendedor removido do catálogo local");
+      await loadCatalogSellers();
+      if (sellerState.catalog.shown) searchCatalog(1, true);
+      renderSellersView();
+    } catch (e) {
+      toast(`Erro ao remover: ${e.message}`);
+    }
+  }
+
+  async function importSellerQuick(id) {
+    if (!id) return;
+    toast("Importando vendedor para o catálogo local…");
+    try {
+      const res = await fetch("/api/catalog/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: String(id), pages: 1 }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      const add = data.adicionados || [];
+      if (add.length) toast(`${add[0].nick || "Vendedor"}: +${add[0].added || 0} anúncio(s) no catálogo local`);
+      else toast((data.erros && data.erros[0]?.erro) || "Não foi possível importar o vendedor");
+    } catch (e) {
+      toast(`Erro ao importar vendedor: ${e.message}`);
     }
   }
 
@@ -825,6 +1340,7 @@
     addRecent(q);
     state.view = "search";
     state.query = q;
+    state.page = 1;
     state.filters.usar_original = false;
     if (patch) Object.assign(state.filters, patch);
     history.pushState(null, "", urlFor());
@@ -845,6 +1361,7 @@
 
   function changeFilters(patch) {
     Object.assign(state.filters, patch);
+    state.page = 1;
     history.replaceState(null, "", urlFor());
     syncFilters();
     search(true);
@@ -958,7 +1475,7 @@
     els.notice.hidden = state.logged;
     if (!state.logged) {
       els.notice.innerHTML =
-        `Modo sem login: os resultados vêm do Hubbuy, que consulta o Xianyu. Os filtros em cinza precisam de login no Goofish. <button type="button" data-open="login">Como ativar</button>`;
+        `Modo sem login: a busca usa o Hubbuy (que consulta o Xianyu) e a aba <button type="button" data-open="sellers"><b>🏪 Vendedores</b></button> puxa perfis e anúncios direto do goofish.com, sem conta. Os filtros em cinza precisam de login. <button type="button" data-open="login">Como ativar</button>`;
     }
   }
 
@@ -1074,8 +1591,8 @@
 
   async function search(reset, opts = {}) {
     const my = ++state.req;
-    if (reset) {
-      state.page = 1;
+    if (reset || opts.keepPage) {
+      if (reset) state.page = 1;
       state.items = [];
       state.terms = [];
       els.title.textContent = `“${state.query}”`;
@@ -1281,24 +1798,30 @@
   }
 
   /* ---------- calculadora ---------- */
-  const calcDefaults = () => ({ china: 10, taxa: 0, intl: 150, icms: 17, ...load(CALC_KEY, {}) });
+  const calcDefaults = () => ({ china: 10, taxa: 0, spread: 0, intl: 150, icms: 17, regime: "fora", ...load(CALC_KEY, {}) });
 
-  /* Encomenda fora do Remessa Conforme (caso do redirecionador): II de 60% sobre
-     produto + frete, e ICMS calculado "por dentro". */
-  function landedCost({ price, china, taxa, intl, icms }, rate) {
-    const produto = price * rate;
-    const freteChina = china * rate;
-    const agente = ((price + china) * rate * taxa) / 100;
+  /* Encomenda fora do Remessa Conforme (padrao p/ redirecionador CSSBuy): II de 60%
+     sobre produto + frete + ICMS "por dentro". Opcao Remessa Conforme e apenas referencia. */
+  function landedCost({ price, china, taxa, spread = 0, intl, icms, regime = "fora" }, rate) {
+    const effRate = rate * (1 + Math.max(0, Number(spread || 0)) / 100);
+    const produto = price * effRate;
+    const freteChina = china * effRate;
+    const agente = ((price + china) * effRate * taxa) / 100;
     const base = produto + freteChina + intl;
-    const ii = base * 0.6;
+    let ii = base * 0.6;
+    if (regime === "remessa" && state.usdBrl && state.usdBrl > 0) {
+      const baseUsd = base / state.usdBrl;
+      ii = baseUsd <= 50 ? base * 0.2 : Math.max(0, base * 0.6 - 20 * state.usdBrl);
+    }
     const icmsValor = ((base + ii) / (1 - icms / 100)) * (icms / 100);
-    return { produto, freteChina, agente, intl, ii, icms: icmsValor, total: base + agente + ii + icmsValor };
+    return { produto, freteChina, agente, intl, ii, icms: icmsValor, total: base + agente + ii + icmsValor, effRate, regime };
   }
 
   function calcHtml(price, freeShipping) {
     const d = calcDefaults();
     const field = (name, label, value) =>
       `<label>${label}<input type="number" min="0" step="any" data-calc="${name}" value="${esc(value)}" /></label>`;
+    const icmsOpts = [17, 18, 19, 20, 20.5, 21, 22, 23];
     return `
       <div class="calc" id="calc">
         <div class="calc-fields">
@@ -1306,14 +1829,22 @@
           ${field("china", "Frete na China (¥)", freeShipping ? 0 : d.china)}
           ${field("intl", "Frete internacional (R$)", d.intl)}
           ${field("taxa", "Taxa do agente (%)", d.taxa)}
+          ${field("spread", "Spread / PIX / IOF (%)", d.spread)}
           <label>ICMS do seu estado
-            <select data-calc="icms">${[17, 18, 19, 20].map((v) => `<option value="${v}"${v === Number(d.icms) ? " selected" : ""}>${v}%</option>`).join("")}</select>
+            <select data-calc="icms">${icmsOpts.map((v) => `<option value="${v}"${Number(v) === Number(d.icms) ? " selected" : ""}>${String(v).replace(".", ",")}%</option>`).join("")}</select>
+          </label>
+          <label>Regime tributário
+            <select data-calc="regime">
+              <option value="fora"${d.regime !== "remessa" ? " selected" : ""}>Fora do Remessa (CSSBuy / padrão)</option>
+              <option value="remessa"${d.regime === "remessa" ? " selected" : ""}>Remessa Conforme (referência)</option>
+            </select>
           </label>
         </div>
         <table id="calc-result"></table>
-        <p class="hint">Estimativa. Frete internacional e taxa do agente são chutes seus: confira no CSSBuy.
-        Considera 60% de Imposto de Importação mais ICMS (compra por redirecionador, fora do Remessa Conforme);
-        a Receita pode arbitrar outro valor. Celular sem homologação da Anatel pode ser retido na chegada.</p>
+        <p class="hint">Estimativa. Frete internacional, taxa do agente e spread/IOF dependem do meio de pagamento: confira no CSSBuy.
+        O padrão usa 60% de Imposto de Importação + ICMS (redirecionador, fora do Remessa Conforme).
+        A opção Remessa Conforme (20% até US$ 50; 60% − US$ 20 acima) é apenas comparativa e exige cotação do dólar.
+        A Receita pode arbitrar outro valor; celular sem homologação da Anatel pode ser retido.</p>
       </div>`;
   }
 
@@ -1321,10 +1852,12 @@
     const box = $("#calc");
     if (!box) return;
     const v = {};
-    $$("[data-calc]", box).forEach((i) => (v[i.dataset.calc] = num(i.value)));
+    $$("[data-calc]", box).forEach((i) => {
+      v[i.dataset.calc] = i.dataset.calc === "regime" ? i.value : num(i.value);
+    });
     if (persist) {
       const d = calcDefaults();
-      const keep = { china: d.china, taxa: v.taxa, intl: v.intl, icms: v.icms };
+      const keep = { china: d.china, taxa: v.taxa, spread: v.spread, intl: v.intl, icms: v.icms, regime: v.regime };
       // com frete gratis o campo vem 0: so grava o frete da China quando foi editado
       if (persist === "china") keep.china = v.china;
       save(CALC_KEY, keep);
@@ -1339,9 +1872,11 @@
       return;
     }
     const r = landedCost(v, state.cnyBrl);
+    const iiLabel = r.regime === "remessa" && state.usdBrl ? "Imposto de Importação (Remessa)" : "Imposto de Importação (60%)";
     const rows = [
-      ["Produto", r.produto], ["Frete na China", r.freteChina], ["Frete internacional", r.intl],
-      ["Taxa do agente", r.agente], ["Imposto de Importação (60%)", r.ii], [`ICMS (${v.icms}%)`, r.icms],
+      ["Produto" + (v.spread ? ` (+${v.spread}% câmbio)` : ""), r.produto],
+      ["Frete na China", r.freteChina], ["Frete internacional", r.intl],
+      ["Taxa do agente", r.agente], [iiLabel, r.ii], [`ICMS (${String(v.icms).replace(".", ",")}%)`, r.icms],
     ];
     table.innerHTML =
       rows.map(([l, x]) => `<tr><td>${l}</td><td>${brl(x)}</td></tr>`).join("") +
@@ -1465,8 +2000,28 @@
       const data = await api("/api/item", { id: it.id });
       if (token !== modalToken) return;
       const det = data.item || {};
+      const descAntes = cleanTitle(it.descricao || it.titulo);
       const merged = { ...it, ...det };
       pool.set(String(it.id), merged);
+      // Atualiza descricao, tags, alertas e avaliacao caso a descricao completa revele novos sinais
+      const descNova = cleanTitle(merged.descricao || merged.titulo);
+      const descEl = $(".item-desc");
+      if (descEl && descNova) descEl.textContent = descNova;
+      const tagsEl = $("#item-tags-slot");
+      if (tagsEl) {
+        tagsEl.innerHTML =
+          tagsHtml(merged, 12) +
+          (merged.frete_gratis ? `<span class="tag tag-good">Frete grátis na China</span>` : "");
+      }
+      const alertEl = $("#item-alert-slot");
+      if (alertEl) {
+        const alerts = merged.alertas || [];
+        const grave = alerts.some((a) => a.nivel !== "atencao");
+        alertEl.innerHTML = alerts.length
+          ? `<div class="alert-box${grave ? " grave" : ""}"><b>⚠ Atenção:</b> ${alerts.map((a) => esc(a.texto)).join(" · ")}. Pergunte antes de pagar.</div>`
+          : "";
+      }
+      if (descNova && descNova !== descAntes) translateModal(merged, token);
       if (Array.isArray(det.versoes) && det.versoes.length) renderVariants(merged, token);
       renderSellerInfo(merged);
       if (det.imagens && det.imagens.length > gallery.imgs.length) {
@@ -1588,6 +2143,8 @@
     const store = variantStore();
     store[String(it.id)] = v.rotulo;
     save(VARIANT_KEY, store);
+    const buyBox = $("#buy-score-slot");
+    if (buyBox) buyBox.innerHTML = buyScoreBoxHtml(it, preco);
     syncWatchlistSoon();
     if (!opts.silent) toast(`Versão ${v.rotulo} selecionada${v.preco != null ? " · ¥ " + cny(v.preco) : ""} — recado e calculadora atualizados`);
   }
@@ -1596,22 +2153,32 @@
     const trustBox = $("#seller-trust-slot");
     if (trustBox) trustBox.innerHTML = sellerTrustBoxHtml(it);
     const buyBox = $("#buy-score-slot");
-    if (buyBox) buyBox.innerHTML = buyScoreBoxHtml(it);
+    const vPreco = selectedVariant && selectedVariant.preco != null ? Number(selectedVariant.preco) : null;
+    if (buyBox) buyBox.innerHTML = buyScoreBoxHtml(it, vPreco);
     const box = $("#seller-section");
     if (!box) return;
     const itens = Array.isArray(it.vendedor_itens) ? it.vendedor_itens : [];
-    if (!itens.length) {
+    const sid = String(it.seller_id || "").trim();
+    if (!itens.length && !sid) {
       box.hidden = true;
       return;
     }
     box.hidden = false;
     const infoBox = $("#seller-info");
-    if (infoBox) infoBox.innerHTML = "";
+    if (infoBox) {
+      infoBox.innerHTML = sid
+        ? `<div class="row seller-actions">
+            <button type="button" class="btn btn-yellow btn-sm" data-seller-catalog-open data-seller-id="${esc(sid)}">🏪 Ver catálogo completo do vendedor</button>
+            <button type="button" class="btn btn-soft btn-sm" data-seller-import data-seller-id="${esc(sid)}">＋ Importar p/ catálogo local</button>
+          </div>`
+        : "";
+    }
     remember(itens);
     const row = $("#seller-items");
     if (row) {
-      row.innerHTML = itens.map(cardHtml).join("");
-      translateCards(row);
+      row.hidden = !itens.length;
+      row.innerHTML = itens.length ? itens.map(cardHtml).join("") : "";
+      if (itens.length) translateCards(row);
     }
   }
 
@@ -1793,8 +2360,8 @@ ${url}`, "Link do anúncio copiado!");
           <div id="buy-score-slot">${buyScoreBoxHtml(it)}</div>
           <div class="item-desc">${esc(title)}</div>
           <div class="item-desc-pt" id="item-desc-pt" hidden></div>
-          <div class="tags">${tagsHtml({ condicao: it.condicao, destaques: it.destaques }, 10)}${it.frete_gratis ? `<span class="tag tag-good">Frete grátis na China</span>` : ""}</div>
-          ${alerts.length ? `<div class="alert-box${grave ? " grave" : ""}"><b>⚠ Atenção:</b> ${alerts.map((a) => esc(a.texto)).join(" · ")}. Pergunte antes de pagar.</div>` : ""}
+          <div class="tags" id="item-tags-slot">${tagsHtml(it, 12)}${it.frete_gratis ? `<span class="tag tag-good">Frete grátis na China</span>` : ""}</div>
+          <div id="item-alert-slot">${alerts.length ? `<div class="alert-box${grave ? " grave" : ""}"><b>⚠ Atenção:</b> ${alerts.map((a) => esc(a.texto)).join(" · ")}. Pergunte antes de pagar.</div>` : ""}</div>
           <div class="buy-row">
             <a class="btn btn-yellow" href="${esc(cssbuyUrl(id))}" target="_blank" rel="noopener">Comprar no CSSBuy ↗</a>
             <button type="button" class="btn btn-dark${saved ? " on" : ""}" data-act="save" data-id="${esc(id)}" data-text="1">${saved ? "♥ Salvo" : "♡ Salvar"}</button>
@@ -1840,7 +2407,7 @@ ${url}`, "Link do anúncio copiado!");
         </div>
       </div>
       <div id="seller-section" hidden>
-        <h3>Mais anúncios deste vendedor</h3>
+        <h3>Vendedor · anúncios</h3>
         <div class="seller-info" id="seller-info"></div>
         <div id="seller-items" class="similar-row"></div>
       </div>
@@ -2035,7 +2602,11 @@ ${url}`, "Link do anúncio copiado!");
           const ec = brPrice > 0 ? (brPrice >= r.total ? ` <span class="save-pos">-${brl(brPrice - r.total)}</span>` : ` <span class="save-neg">+${brl(r.total - brPrice)}</span>`) : "";
           return `<b>${brl(r.total)}</b>${ec}`;
         })()}</div>
-        <div class="cmp-row"><span>Compra:</span> ${buyScorePillHtml(it)}</div>
+        <div class="cmp-row"><span>Compra:</span> ${(() => {
+          const c = scoreCompra(it, it.preco_cny, false);
+          const tip = [c.rotulo + ` (${c.score}/100)`, ...(c.motivos || [])].join(" · ");
+          return `<span class="buy-score-pill buy-${esc(c.nivel)}" title="${esc(tip)}">★ ${c.score}</span>`;
+        })()}</div>
         ${(it.specs || []).length ? `<div class="cmp-row"><span>Specs:</span> ${esc((it.specs || []).join(" · "))}</div>` : ""}
         <div class="cmp-row"><span>Vendedor:</span> ${esc(it.loja || "—")}${it.cidade ? " · " + esc(it.cidade) : ""}</div>
         <div class="cmp-row"><span>Reputação:</span> ${(() => {
@@ -2082,7 +2653,7 @@ ${url}`, "Link do anúncio copiado!");
       const vers = (it.versoes || []).map((v) => `${v.rotulo}${v.preco != null ? "=" + v.preco : ""}`).join(" | ");
       const vinfo = it.vendedor_info || {};
       const rBr = estLandedBrl(it, it.preco_cny);
-      const sc = it.compra || scoreCompra(it);
+      const sc = scoreCompra(it, it.preco_cny, false);
       rows.push([
         it.id, cleanTitle(it.titulo || ""), it.preco_cny,
         rBr ? rBr.total.toFixed(2) : "",
@@ -2162,10 +2733,15 @@ ${url}`, "Link do anúncio copiado!");
     try {
       await fetch("/api/watchlist", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ itens: items, webhook: cfg.webhook, intervalo: 900 }),
+        body: JSON.stringify({ itens: items, webhook: cfg.webhook }),
       });
     } catch {}
   }
+  const nowSec = () => Math.floor(Date.now() / 1000);
+  const normSeenSec = (v) => {
+    const n = Number(v) || 0;
+    return n > 1e11 ? Math.floor(n / 1000) : n;
+  };
   function notifyAlert(texto) {
     try {
       if ("Notification" in window && Notification.permission === "granted") {
@@ -2213,7 +2789,7 @@ ${url}`, "Link do anúncio copiado!");
     });
     save(LIST_KEY, nova);
     renderCount();
-    save(SEEN_KEY, Math.max(Date.now(), ...(data.alertas || []).map((a) => a.ts || 0)));
+    save(SEEN_KEY, Math.max(nowSec(), ...(data.alertas || []).map((a) => normSeenSec(a.ts))));
     for (const a of data.alertas || []) {
       if (!silent) toast(a.texto);
       notifyAlert(a.texto);
@@ -2225,11 +2801,11 @@ ${url}`, "Link do anúncio copiado!");
       const res = await fetch("/api/watchlist");
       const data = await res.json();
       const alerts = data.alertas || [];
-      const seen = Number(load(SEEN_KEY, 0)) || 0;
-      const novos = alerts.filter((a) => (a.ts || 0) > seen);
+      const seen = normSeenSec(load(SEEN_KEY, 0));
+      const novos = alerts.filter((a) => normSeenSec(a.ts) > seen);
       if (novos.length) {
-        save(SEEN_KEY, Math.max(...novos.map((a) => a.ts || 0)));
-        for (const a of novos.slice(-3)) {
+        save(SEEN_KEY, Math.max(...novos.map((a) => normSeenSec(a.ts))));
+        for (const a of novos.slice(0, 3).reverse()) {
           toast(a.texto);
           notifyAlert(a.texto);
         }
@@ -2421,8 +2997,15 @@ ${url}`, "Link do anúncio copiado!");
            ${compareIds.length >= 2 ? `<button type="button" class="btn btn-soft" data-open-compare>⚖ Comparar (${compareIds.length})</button>` : ""}
            <button type="button" class="btn btn-soft" data-clear-list>Limpar</button>
          </div>
+         <div id="clear-list-confirm" class="confirm-bar" hidden>
+           <span>Apagar todos os itens da lista?</span>
+           <span>
+             <button type="button" class="btn btn-yellow btn-sm" data-clear-list-yes>Apagar tudo</button>
+             <button type="button" class="btn btn-soft btn-sm" data-clear-list-no>Cancelar</button>
+           </span>
+         </div>
          <div class="watch-cfg">
-           <label class="check-row-item"><input type="checkbox" id="watch-auto"${cfg.auto ? " checked" : ""} /> Monitorar preços automaticamente (a cada 15 min enquanto o app estiver aberto + servidor)</label>
+           <label class="check-row-item"><input type="checkbox" id="watch-auto"${cfg.auto ? " checked" : ""} /> Monitorar preços e alertas de busca automaticamente no servidor</label>
            <input type="text" id="watch-webhook" value="${esc(cfg.webhook)}" placeholder="Webhook opcional p/ alertas: ntfy, Discord ou Telegram (https://...)" />
          </div>
          <div class="row">
@@ -2438,6 +3021,60 @@ ${url}`, "Link do anúncio copiado!");
       true
     );
     loadSavedSearches();
+    translateListTitles();
+  }
+
+  async function translateListTitles() {
+    if (!state.autoTranslate) return;
+    const elsT = $$("#modal-body .list-item .t");
+    if (!elsT.length) return;
+    const texts = elsT.map((el) => el.textContent.trim());
+    try {
+      const trs = await translateBatch(texts);
+      elsT.forEach((el, i) => {
+        const tr = trs[i];
+        if (tr && tr !== texts[i] && el.isConnected) {
+          el.title = texts[i];
+          el.textContent = tr;
+        }
+      });
+    } catch {}
+  }
+
+  function openSaveSearchAlert() {
+    if (!state.query) return toast("Faça uma busca primeiro");
+    const cond = state.filters.cond || "novo";
+    const defScore = trustedOnly ? 80 : 70;
+    openModal(
+      `<h2>🔔 Novo alerta de busca</h2>
+       <form class="inline-form" id="search-alert-form">
+         <label>Termo monitorado
+           <input type="text" name="q" value="${esc(state.query)}" maxlength="120" required />
+         </label>
+         <label>Condição
+           <select name="cond">
+             <option value=""${cond === "" ? " selected" : ""}>Qualquer estado</option>
+             <option value="lacrado"${cond === "lacrado" ? " selected" : ""}>Somente lacrado (全新未拆)</option>
+             <option value="novo"${cond === "novo" ? " selected" : ""}>Somente novo (全新)</option>
+             <option value="99"${cond === "99" ? " selected" : ""}>99新 ou melhor</option>
+             <option value="95"${cond === "95" ? " selected" : ""}>95新 ou melhor</option>
+             <option value="usado"${cond === "usado" ? " selected" : ""}>Usado / retirada</option>
+           </select>
+         </label>
+         <label>Teto de preço em ¥ (CNY, vazio = qualquer)
+           <input type="number" name="max_cny" min="0" step="any" value="${esc(state.filters.max || "")}" placeholder="Ex.: 1300" />
+         </label>
+         <label>Nota mínima do vendedor (0 a 100)
+           <input type="number" name="min_score" min="0" max="100" step="1" value="${defScore}" />
+         </label>
+         <div class="row">
+           <button type="submit" class="btn btn-yellow">Salvar alerta</button>
+           <button type="button" class="btn btn-soft" data-close>Cancelar</button>
+         </div>
+       </form>
+       <p class="hint">O servidor verifica automaticamente suas buscas salvas e envia notificação no navegador (e webhook, se configurado).</p>`,
+      true
+    );
   }
 
   async function loadSavedSearches() {
@@ -2470,9 +3107,24 @@ ${url}`, "Link do anúncio copiado!");
       if (/^[=+\-@\t]/.test(s)) s = "'" + s; // titulo de vendedor nao vira formula
       return `"${s.replace(/"/g, '""')}"`;
     };
-    const rows = [["codigo", "titulo", "preco_cny", "preco_brl_aprox", "vendedor", "goofish", "cssbuy"]];
+    const vs = variantStore();
+    const rows = [["codigo", "titulo", "versao", "preco_cny", "preco_brl_aprox", "custo_br_est", "score_compra", "condicao", "vendedor", "reputacao_score", "goofish", "cssbuy"]];
     for (const x of getList()) {
-      rows.push([x.id, cleanTitle(x.titulo), x.preco_cny, state.cnyBrl ? (x.preco_cny * state.cnyBrl).toFixed(2) : "", x.loja, goofishUrl(x.id), cssbuyUrl(x.id)]);
+      const rot = vs[String(x.id)] || "";
+      const vers = Array.isArray(x.versoes) ? x.versoes : [];
+      const v = rot ? vers.find((y) => y.rotulo === rot) : null;
+      const preco = v && v.preco != null ? Number(v.preco) : x.preco_var != null ? Number(x.preco_var) : Number(x.preco_cny || 0);
+      const rBr = estLandedBrl(x, preco);
+      const sc = scoreCompra(x, preco, false);
+      const vscore = x.vendedor_info && x.vendedor_info.confiabilidade ? x.vendedor_info.confiabilidade.score : "";
+      rows.push([
+        x.id, cleanTitle(x.titulo), rot, preco,
+        state.cnyBrl ? (preco * state.cnyBrl).toFixed(2) : "",
+        rBr ? rBr.total.toFixed(2) : "",
+        sc && sc.score != null ? sc.score : "",
+        x.condicao || "", x.loja || "", vscore ?? "",
+        goofishUrl(x.id), cssbuyUrl(x.id),
+      ]);
     }
     const blob = new Blob(["\ufeff" + rows.map((r) => r.map(cell).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" });
     const a = document.createElement("a");
@@ -2528,6 +3180,7 @@ ${url}`, "Link do anúncio copiado!");
     else if (name === "calc") openCalc();
     else if (name === "guide" || name === "login") openGuide(name);
     else if (name === "paste") openPaste();
+    else if (name === "sellers") openSellersView("");
     else if (name === "top") window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
@@ -2561,6 +3214,42 @@ ${url}`, "Link do anúncio copiado!");
   });
 
   document.addEventListener("submit", (e) => {
+    if (e.target.id === "search-alert-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const q = String(fd.get("q") || "").trim();
+      if (!q) return toast("Informe o termo da busca");
+      fetch("/api/watchlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          acao: "save-search",
+          q,
+          cond: String(fd.get("cond") || ""),
+          max_cny: String(fd.get("max_cny") || ""),
+          min_score: String(fd.get("min_score") || "0"),
+        }),
+      })
+        .then((r) => r.json())
+        .then((d) => {
+          if (d.ok) {
+            toast("Alerta de busca salvo em Minha lista!");
+            openList();
+          } else toast(d.error || "Erro ao salvar");
+        })
+        .catch(() => toast("Erro ao salvar alerta"));
+      return;
+    }
+    if (e.target.id === "seller-import-form") {
+      e.preventDefault();
+      importSellersFromForm();
+      return;
+    }
+    if (e.target.id === "catalog-search-form") {
+      e.preventDefault();
+      searchCatalog(1, true);
+      return;
+    }
     if (!e.target.matches("[data-paste-form]")) return;
     e.preventDefault();
     const v = $("input", e.target).value.trim();
@@ -2647,11 +3336,58 @@ ${url}`, "Link do anúncio copiado!");
     const contactTr = t.closest("[data-contact-translate]");
     if (contactTr) return translateContactMessage(contactTr);
 
+    // vendedores / catálogo local
+    const sellerOpen = t.closest("[data-seller-catalog-open]");
+    if (sellerOpen) return openSellersView(sellerOpen.dataset.sellerId || "");
+    const sellerImp = t.closest("[data-seller-import]");
+    if (sellerImp) return importSellerQuick(sellerImp.dataset.sellerId);
+    const sellerView = t.closest("[data-seller-view]");
+    if (sellerView) {
+      const sid = sellerView.dataset.sellerView;
+      sellerState.currentId = sid;
+      sellerState.pendingSeller = "";
+      history.replaceState(null, "", urlFor());
+      loadSeller(sid, 1);
+      return;
+    }
+    if (t.closest("[data-seller-close]")) {
+      sellerState.currentId = "";
+      sellerState.current = null;
+      history.replaceState(null, "", `${location.pathname}?vendedores=1`);
+      renderSellerDetail();
+      renderSellersListActive();
+      return;
+    }
+    const sellerSync = t.closest("[data-seller-sync]");
+    if (sellerSync) {
+      return syncSeller(sellerSync.dataset.sellerSync, Number(sellerSync.dataset.pages) || 5, sellerSync.dataset.reset === "1");
+    }
+    const sellerRemove = t.closest("[data-seller-remove]");
+    if (sellerRemove) return removeSeller(sellerRemove.dataset.sellerRemove);
+    const sellerGroup = t.closest("[data-seller-group]");
+    if (sellerGroup) {
+      return loadSeller(sellerState.currentId, 1, {
+        grupo: sellerGroup.dataset.sellerGroup,
+        grupoNome: sellerGroup.dataset.sellerGroupName || "",
+      });
+    }
+    if (t.closest("#seller-load-more")) {
+      if (sellerState.current && !sellerState.loadingSeller) {
+        loadSeller(sellerState.currentId, Number(sellerState.current.page || 1) + 1);
+      }
+      return;
+    }
+    if (t.closest("#catalog-more")) {
+      if (!sellerState.catalog.loading) searchCatalog((sellerState.catalog.page || 1) + 1, false);
+      return;
+    }
+
     const pageBtn = t.closest("[data-page]");
     if (pageBtn) {
       const n = Number(pageBtn.dataset.page);
       if (n >= 1 && n !== state.page) {
         state.page = n;
+        history.replaceState(null, "", urlFor());
         els.grid.scrollIntoView({ behavior: "smooth", block: "start" });
         search(false);
       }
@@ -2700,22 +3436,7 @@ ${url}`, "Link do anúncio copiado!");
       toast("Modo Compra segura (novo) ativado!");
       return;
     }
-    if (t.closest("#save-search-alert-btn")) {
-      if (!state.query) return toast("Faça uma busca primeiro");
-      const maxStr = window.prompt(`Teto de preço em ¥ (CNY) para "${state.query}" (vazio = qualquer):`, state.filters.max || "");
-      if (maxStr === null) return;
-      const scoreStr = window.prompt("Nota mínima do vendedor (0 a 100):", trustedOnly ? "80" : "70");
-      if (scoreStr === null) return;
-      fetch("/api/watchlist", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ acao: "save-search", q: state.query, cond: state.filters.cond || "novo", max_cny: maxStr, min_score: scoreStr }),
-      })
-        .then((r) => r.json())
-        .then((d) => toast(d.ok ? "Alerta de busca salvo em Minha lista!" : (d.error || "Erro ao salvar")))
-        .catch(() => toast("Erro ao salvar alerta"));
-      return;
-    }
+    if (t.closest("#save-search-alert-btn")) return openSaveSearchAlert();
     if (t.closest("[data-new-item-questions]")) {
       const note = $("#note");
       if (note) {
@@ -2810,7 +3531,17 @@ ${url}`, "Link do anúncio copiado!");
     if (t.closest("[data-import-backup]")) return $("#import-backup")?.click();
     if (t.closest("#img-search-btn")) return openImageSearch();
     if (t.closest("[data-run-image]")) return runImageSearch();
-    if (t.closest("[data-clear-list]") && window.confirm("Apagar todos os itens da lista?")) {
+    if (t.closest("[data-clear-list]")) {
+      const bar = $("#clear-list-confirm");
+      if (bar) bar.hidden = false;
+      return;
+    }
+    if (t.closest("[data-clear-list-no]")) {
+      const bar = $("#clear-list-confirm");
+      if (bar) bar.hidden = true;
+      return;
+    }
+    if (t.closest("[data-clear-list-yes]")) {
       setList([]);
       $$('.card [data-act="save"]').forEach((b) => {
         b.classList.remove("on");
@@ -3015,6 +3746,13 @@ ${url}`, "Link do anúncio copiado!");
       els.rateNote.textContent = `¥1 ≈ ${brl(state.cnyBrl)} · ${rate.value.fonte}`;
     }
     state.logged = status.status === "fulfilled" && !!status.value.goofish.direct_available;
+    if (status.status === "fulfilled" && status.value.catalogo) {
+      sellerState.meta = { vendedores: status.value.catalogo.vendedores || 0, itens: status.value.catalogo.itens || 0 };
+      if (els.sellersCount) {
+        els.sellersCount.hidden = !sellerState.meta.vendedores;
+        els.sellersCount.textContent = String(sellerState.meta.vendedores);
+      }
+    }
     compareIds = load(COMPARE_KEY, []).filter(Boolean);
     applyLoginState();
     readUrl();
@@ -3024,10 +3762,10 @@ ${url}`, "Link do anúncio copiado!");
     if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
+    // O servidor ja verifica watchlist e buscas-alvo em background; aqui so lemos novos alertas.
     setInterval(() => {
-      if (watchCfg().auto && getList().length && !document.hidden) checkPrices(true);
-    }, 15 * 60 * 1000);
-    setInterval(pollWatchAlerts, 60 * 1000);
+      if (watchCfg().auto && !document.hidden) pollWatchAlerts();
+    }, 60 * 1000);
     setTimeout(pollWatchAlerts, 3000);
   }
 

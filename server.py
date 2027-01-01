@@ -79,21 +79,28 @@ PAGE_CACHE_FILE = os.environ.get(
 HIT_POOL = cf.ThreadPoolExecutor(max_workers=4)
 
 
+_PAGE_SAVE_LOCK = threading.Lock()
+
+
 def _page_cache_salvar():
+    if not _PAGE_SAVE_LOCK.acquire(blocking=False):
+        return
     try:
         with CACHE_LOCK:
             itens = sorted(
                 ((k, v) for k, v in PAGE_CACHE.items() if isinstance(v[1], list) and v[1]),
                 key=lambda kv: -kv[1][0],
-            )[:300]
+            )[:200]
         data = {f"{k[0]}|{k[1]}": [ts, raw] for k, (ts, raw) in itens}
         os.makedirs(os.path.dirname(PAGE_CACHE_FILE), exist_ok=True)
-        tmp = PAGE_CACHE_FILE + ".tmp"
+        tmp = f"{PAGE_CACHE_FILE}.{threading.get_ident()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
         os.replace(tmp, PAGE_CACHE_FILE)
     except Exception:  # noqa: BLE001
         pass
+    finally:
+        _PAGE_SAVE_LOCK.release()
 
 
 def _page_cache_carregar():
@@ -128,8 +135,61 @@ except Exception:  # noqa: BLE001
 IMG_CACHE_DIR = os.environ.get(
     "GOOFISH_IMG_CACHE", os.path.join(os.path.expanduser("~"), ".cache", "goofish-br", "img")
 )
+IMG_CACHE_MAX_BYTES = max(10, int(os.environ.get("GOOFISH_IMG_CACHE_MAX_MB", "150") or 150)) * 1024 * 1024
+_IMG_PRUNE_LOCK = threading.Lock()
+_IMG_LAST_PRUNE = 0.0
 IMG_W = {120, 160, 240, 360, 480, 720, 960, 1280, 1600}
 IMG_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
+def _img_cache_prune():
+    """Remove imagens mais antigas quando IMG_CACHE_DIR passa do limite."""
+    if not _IMG_PRUNE_LOCK.acquire(blocking=False):
+        return
+    try:
+        entries = []
+        total = 0
+        for root, _dirs, files in os.walk(IMG_CACHE_DIR):
+            for name in files:
+                if not name.endswith(".bin"):
+                    continue
+                p = os.path.join(root, name)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                total += st.st_size
+                entries.append((st.st_mtime, st.st_size, p))
+        if total <= IMG_CACHE_MAX_BYTES:
+            return
+        alvo = int(IMG_CACHE_MAX_BYTES * 0.8)
+        entries.sort(key=lambda x: x[0])
+        for _mt, sz, p in entries:
+            if total <= alvo:
+                break
+            try:
+                os.unlink(p)
+                total -= sz
+            except OSError:
+                continue
+            ct = p[:-4] + ".ct"
+            try:
+                os.unlink(ct)
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        _IMG_PRUNE_LOCK.release()
+
+
+def _img_cache_prune_maybe():
+    global _IMG_LAST_PRUNE
+    agora = time.time()
+    if agora - _IMG_LAST_PRUNE < 600:
+        return
+    _IMG_LAST_PRUNE = agora
+    threading.Thread(target=_img_cache_prune, daemon=True).start()
 
 
 def _img_url_permitida(u):
@@ -208,6 +268,7 @@ def _img_buscar(u, w):
         os.replace(tmp, data_path)
         with open(type_path, "w", encoding="utf-8") as f:
             f.write(ctype)
+        _img_cache_prune_maybe()
     except Exception:  # noqa: BLE001
         pass
     return body, ctype
@@ -833,7 +894,7 @@ def do_search(params):
     if not p.q:
         return {"error": "Informe o termo de busca."}, 400
 
-    session = bg.requests.Session()
+    session = HTTP_SESSION
     info = get_rate(session)
     taxa = 1.0 / info["cny_brl"] if info["cny_brl"] else None
 
@@ -924,8 +985,16 @@ def do_search(params):
             return {"error": f"O Hubbuy não respondeu: {r['erro']}"}, 502
 
     direto = fonte == "goofish"
-    compra.marcar_precos_fora_do_padrao(itens)
     itens, ocultados, medianas = filtrar(itens, p, direto)
+    # Marca precos fora do padrao APOS filtrar iscas/alugueis/condicao, separando novos e usados
+    novos_grp = [x for x in itens if (x.get("sub_condicao") or "") in ("lacrado", "novo") or (x.get("nota_condicao") or 0) >= 100]
+    usados_grp = [x for x in itens if x not in novos_grp]
+    if len(novos_grp) >= 6:
+        compra.marcar_precos_fora_do_padrao(novos_grp)
+    if len(usados_grp) >= 6:
+        compra.marcar_precos_fora_do_padrao(usados_grp)
+    if len(novos_grp) < 6 and len(usados_grp) < 6:
+        compra.marcar_precos_fora_do_padrao(itens)
     total_bruto = len(itens)
 
     ignorados = []
@@ -1006,7 +1075,7 @@ def do_similar(params):
         if hit and now - hit[0] < SIMILAR_TTL:
             return hit[1], 200
 
-    session = bg.requests.Session()
+    session = HTTP_SESSION
     taxa = divisor_brl(session)
 
     fonte = "hubbuy"
@@ -1082,7 +1151,7 @@ def do_feed(params):
         page = max(1, min(int((params.get("page") or ["1"])[0]), 5))
     except ValueError:
         page = 1
-    info = get_rate(bg.requests.Session())
+    info = get_rate(HTTP_SESSION)
     taxa = 1.0 / info["cny_brl"] if info["cny_brl"] else None
     try:
         itens = guardar(gd.feed(page=page, taxa=taxa))
@@ -1182,8 +1251,7 @@ def do_item(params):
 
     erro = None
     login_required = False
-    session = bg.requests.Session()
-    info = get_rate(session)
+    info = get_rate(HTTP_SESSION)
     cny_brl = info.get("cny_brl") if isinstance(info, dict) else None
     taxa = (1.0 / cny_brl) if cny_brl else None
 
@@ -1197,16 +1265,29 @@ def do_item(params):
         if not det.get("imagens"):
             det["imagens"] = [det.get("imagem")] if det.get("imagem") else []
         try:
-            versoes = compra.extrair_versoes(
+            frete_antes = bool(det.get("frete_gratis"))
+            alertas_antes = list(det.get("alertas") or [])
+            analise = compra.analisar(
                 det.get("descricao") or det.get("titulo") or "",
                 det.get("preco_cny"),
-                det.get("titulo") or "",
+                det.get("loja") or "",
             )
-            if versoes:
-                det["versoes"] = versoes
-            capacidades = compra.extrair_capacidades(det.get("descricao") or det.get("titulo") or "")
-            if capacidades:
-                det["capacidades"] = capacidades
+            # Preserva alertas ja existentes (ex.: "barato" ou mock de cache) e soma os novos da descricao
+            vistos_a = {a.get("id") for a in alertas_antes if isinstance(a, dict)}
+            alertas_merged = list(alertas_antes)
+            for a in analise.get("alertas") or []:
+                if a.get("id") not in vistos_a:
+                    alertas_merged.append(a)
+                    vistos_a.add(a.get("id"))
+            det["alertas"] = alertas_merged
+            if frete_antes or analise.get("frete_gratis") or "包邮" in (det.get("tags") or []):
+                det["frete_gratis"] = True
+            for k in ("nota_condicao", "sub_condicao", "condicao", "specs", "destaques", "daigou", "daigou_origem", "versoes", "capacidades"):
+                v = analise.get(k)
+                if v not in (None, "", [], False):
+                    det[k] = v
+                elif k not in det:
+                    det[k] = v
         except Exception:  # noqa: BLE001
             pass
         with CACHE_LOCK:
@@ -1292,7 +1373,7 @@ def do_sellers(payload):
 
     erros = 0
     if faltando:
-        info = get_rate(bg.requests.Session())
+        info = get_rate(HTTP_SESSION)
         taxa = 1.0 / info["cny_brl"] if info["cny_brl"] else None
         bloqueado = threading.Event()
 
@@ -1301,7 +1382,7 @@ def do_sellers(payload):
                 return oid, None, "skip"
             try:
                 det = gd.detail_public(oid, taxa=taxa)
-            except gd.GoofishRiskError as e:
+            except (gd.GoofishRiskError, gd.GoofishLoginRequired) as e:
                 bloqueado.set()
                 return oid, None, str(e)
             except Exception as e:  # noqa: BLE001
@@ -1341,6 +1422,541 @@ def do_sellers(payload):
             ex.shutdown(wait=False, cancel_futures=True)
 
     return {"vendedores": vendedores, "erros": erros}, 200
+
+
+# ---------------------------------------------------------------------------
+# Vendedores do Goofish + catalogo local (funciona sem login)
+# ---------------------------------------------------------------------------
+SELLER_CATALOG_FILE = os.environ.get(
+    "GOOFISH_SELLER_CATALOG",
+    os.path.join(os.path.expanduser("~"), ".cache", "goofish-br", "sellers_catalog.json"),
+)
+SELLER_PROFILE_TTL = 6 * 3600
+SELLER_LOCK = threading.RLock()
+_SELLER_CATALOG = None
+_SELLER_PROFILE_CACHE = {}
+_SELLER_GROUPS = {}
+
+
+def _catalog_load():
+    global _SELLER_CATALOG
+    with SELLER_LOCK:
+        if _SELLER_CATALOG is None:
+            data = _arquivo_json_load(SELLER_CATALOG_FILE, {})
+            if not isinstance(data.get("sellers"), dict):
+                data["sellers"] = {}
+            if not isinstance(data.get("items"), dict):
+                data["items"] = {}
+            _SELLER_CATALOG = data
+        return _SELLER_CATALOG
+
+
+def _catalog_save():
+    with SELLER_LOCK:
+        if _SELLER_CATALOG is not None:
+            _arquivo_json_save(SELLER_CATALOG_FILE, _SELLER_CATALOG)
+
+
+def _catalog_reset_cache():
+    global _SELLER_CATALOG
+    with SELLER_LOCK:
+        _SELLER_CATALOG = None
+
+
+def _extrair_seller_id(texto):
+    """Aceita id numerico, link /personal?userId=... ou link de anuncio (resolve o vendedor)."""
+    raw = str(texto or "").strip()
+    if not raw:
+        return ""
+    if raw.isdigit() and len(raw) >= 5:
+        return raw
+    m = re.search(r"(?:userId|sellerId|peerUserId|user_id|seller_id)=(\d{5,})", raw, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"/(?:personal|user|seller|profile)/(\d{5,})", raw, re.I)
+    if m:
+        return m.group(1)
+    oid = compra.extrair_id(raw, resolver=False) if ("item" in raw or "cssbuy" in raw or "goofish" in raw or "tb.cn" in raw or raw.isdigit()) else None
+    if oid:
+        try:
+            det = gd.detail_public(str(oid))
+            sid = re.sub(r"\D", "", str((det or {}).get("seller_id") or ""))
+            return sid
+        except Exception:  # noqa: BLE001
+            return ""
+    if re.fullmatch(r"\d{5,}", raw):
+        return raw
+    return ""
+
+
+def _seller_profile(uid, refresh=False):
+    uid = re.sub(r"\D", "", str(uid or ""))
+    if not uid:
+        raise gd.GoofishError("seller_id invalido")
+    now = time.time()
+    with SELLER_LOCK:
+        hit = _SELLER_PROFILE_CACHE.get(uid)
+        if hit and not refresh and now - hit[0] < SELLER_PROFILE_TTL:
+            return dict(hit[1])
+        cat = _catalog_load()
+        saved = (cat.get("sellers") or {}).get(uid)
+        if saved and not refresh and now - float(saved.get("profile_at") or 0) < SELLER_PROFILE_TTL:
+            prof = {k: v for k, v in saved.items() if k not in ("sync", "sync_grupos", "added_at", "profile_at")}
+            _SELLER_PROFILE_CACHE[uid] = (now, prof)
+            return dict(prof)
+    prof = gd.seller_profile(uid)
+    with SELLER_LOCK:
+        _SELLER_PROFILE_CACHE[uid] = (now, prof)
+        cat = _catalog_load()
+        if uid in cat["sellers"]:
+            cat["sellers"][uid].update({k: v for k, v in prof.items()})
+            cat["sellers"][uid]["profile_at"] = now
+            _catalog_save()
+    return dict(prof)
+
+
+def _catalogo_info(uid):
+    with SELLER_LOCK:
+        cat = _catalog_load()
+        s = cat["sellers"].get(str(uid))
+        if not s:
+            return {"importado": False}
+        sync = dict(s.get("sync") or {})
+        cached = sum(1 for it in cat["items"].values() if str(it.get("seller_id") or "") == str(uid))
+        return {
+            "importado": True,
+            "itens_no_catalogo": cached,
+            "pagina_atual": sync.get("next_page", 1),
+            "paginas_sincronizadas": sync.get("pages_synced", 0),
+            "tem_mais": bool(sync.get("has_more", True)) and int(sync.get("next_page", 1)) <= gd.SELLER_MAX_PAGE,
+            "limite_paginas": gd.SELLER_MAX_PAGE,
+            "ultima_sync": sync.get("last_sync"),
+        }
+
+
+def _synced_seller_key(uid, group_id):
+    return str(group_id) if group_id not in (None, "") else ""
+
+
+def _sync_seller(uid, pages=1, reset=False, group_id=None, group_name=None):
+    """Baixa N paginas (20 itens cada) do vendedor para o catalogo local. Devolve resumo."""
+    pages = max(1, min(int(pages or 1), 10))
+    uid = re.sub(r"\D", "", str(uid or ""))
+    if not uid:
+        raise gd.GoofishError("seller_id invalido")
+    prof = _seller_profile(uid)
+    info = get_rate(HTTP_SESSION)
+    taxa = 1.0 / info["cny_brl"] if info["cny_brl"] else None
+    gkey = _synced_seller_key(uid, group_id)
+    now = time.time()
+    with SELLER_LOCK:
+        cat = _catalog_load()
+        s = cat["sellers"].get(uid)
+        if s is None:
+            s = {
+                "seller_id": uid,
+                "added_at": now,
+                "sync": {"next_page": 1, "pages_synced": 0, "items_cached": 0, "has_more": True, "done": False},
+                "sync_grupos": {},
+            }
+            s.update(prof)
+            s["profile_at"] = now
+            cat["sellers"][uid] = s
+        if gkey:
+            sg = s.setdefault("sync_grupos", {}).get(gkey) or {
+                "group_id": group_id,
+                "group_name": group_name or "",
+                "next_page": 1,
+                "pages_synced": 0,
+                "items_cached": 0,
+                "has_more": True,
+                "done": False,
+            }
+            if group_name:
+                sg["group_name"] = group_name
+            state = sg
+        else:
+            state = s.setdefault("sync", {"next_page": 1, "pages_synced": 0, "items_cached": 0, "has_more": True, "done": False})
+        if reset:
+            state.update({"next_page": 1, "pages_synced": 0, "items_cached": 0, "has_more": True, "done": False})
+            for iid in [k for k, it in cat["items"].items() if str(it.get("seller_id") or "") == uid and (not gkey or str(it.get("_group_id") or "") == gkey)]:
+                cat["items"].pop(iid, None)
+        start_page = int(state.get("next_page") or 1)
+
+    added_new = 0
+    fetched = 0
+    last_error = None
+    page = start_page
+    groups_seen = []
+    has_more = False
+    total = None
+    for _ in range(pages):
+        if page > gd.SELLER_MAX_PAGE:
+            has_more = False
+            break
+        try:
+            res = gd.seller_items(
+                uid, page=page, group_id=group_id, group_name=group_name, taxa=taxa, seller=prof
+            )
+        except gd.GoofishError as e:
+            last_error = str(e)
+            break
+        except Exception as e:  # noqa: BLE001
+            last_error = str(e)
+            break
+        itens = guardar(res.get("itens") or [])
+        fetched += len(itens)
+        if res.get("groups"):
+            groups_seen = res["groups"]
+            with SELLER_LOCK:
+                _SELLER_GROUPS[uid] = groups_seen
+        with SELLER_LOCK:
+            cat = _catalog_load()
+            for it in itens:
+                iid = str(it.get("id") or "")
+                if not iid:
+                    continue
+                it2 = dict(it)
+                it2["seller_id"] = uid
+                it2["loja"] = it2.get("loja") or prof.get("nick") or ""
+                it2["avatar_vendedor"] = it2.get("avatar_vendedor") or prof.get("avatar") or ""
+                it2.setdefault("url_goofish", f"https://www.goofish.com/item?id={iid}")
+                it2.setdefault("url_cssbuy", f"https://www.cssbuy.com/item-xianyu-{iid}.html")
+                old = cat["items"].get(iid)
+                if old is None:
+                    added_new += 1
+                    it2["_first_seen"] = now
+                else:
+                    it2["_first_seen"] = old.get("_first_seen") or now
+                it2["_last_seen"] = now
+                if gkey:
+                    it2["_group_id"] = gkey
+                cat["items"][iid] = it2
+        has_more = bool(res.get("has_more"))
+        total = res.get("total") if res.get("total") is not None else total
+        page += 1
+        if not has_more:
+            break
+    # grava estado final
+    with SELLER_LOCK:
+        cat = _catalog_load()
+        s = cat["sellers"].get(uid)
+        if s is not None:
+            s.update({k: v for k, v in prof.items()})
+            s["profile_at"] = now
+            if gkey:
+                st = s.setdefault("sync_grupos", {}).setdefault(gkey, {"group_id": group_id, "group_name": group_name or ""})
+            else:
+                st = s.setdefault("sync", {})
+            st.update(
+                {
+                    "next_page": page,
+                    "pages_synced": int(st.get("pages_synced") or 0) + (page - start_page),
+                    "items_cached": sum(
+                        1
+                        for it in cat["items"].values()
+                        if str(it.get("seller_id") or "") == uid and (not gkey or str(it.get("_group_id") or "") == str(gkey))
+                    ),
+                    "has_more": has_more and page <= gd.SELLER_MAX_PAGE,
+                    "done": not has_more or page > gd.SELLER_MAX_PAGE,
+                    "last_sync": time.time(),
+                    "limit_page": gd.SELLER_MAX_PAGE,
+                }
+            )
+            if group_name:
+                st["group_name"] = group_name
+            if last_error:
+                st["last_error"] = last_error
+            else:
+                st.pop("last_error", None)
+            _catalog_save()
+    return {
+        "seller_id": uid,
+        "adicionados": added_new,
+        "baixados": fetched,
+        "paginas": page - start_page,
+        "proxima_pagina": page,
+        "has_more": has_more and page <= gd.SELLER_MAX_PAGE,
+        "limite_paginas": gd.SELLER_MAX_PAGE,
+        "total_vendedor": total if total is not None else prof.get("items_total"),
+        "erro": last_error,
+        "catalogo": _catalogo_info(uid),
+    }
+
+
+def do_seller(params):
+    """Perfil + anuncios de um vendedor direto do Goofish (sem login)."""
+    raw = (params.get("id") or params.get("seller_id") or params.get("url") or [""])[0].strip()
+    uid = _extrair_seller_id(raw)
+    if not uid:
+        return {"error": "Informe o id do vendedor (ex.: 2221403668794) ou o link goofish.com/personal?userId=..."}, 400
+    try:
+        page = max(1, min(int((params.get("page") or ["1"])[0]), gd.SELLER_MAX_PAGE))
+    except ValueError:
+        page = 1
+    refresh = (params.get("refresh") or ["0"])[0] in ("1", "true")
+    grupo = (params.get("grupo") or params.get("group_id") or [""])[0].strip()
+    grupo_nome = (params.get("grupo_nome") or params.get("group_name") or [""])[0].strip()
+    if grupo and not grupo_nome:
+        with SELLER_LOCK:
+            for g in _SELLER_GROUPS.get(uid, []) or []:
+                if str(g.get("group_id")) == grupo:
+                    grupo_nome = g.get("group_name") or ""
+                    break
+    try:
+        prof = _seller_profile(uid, refresh=refresh)
+    except gd.GoofishError as e:
+        return {"error": f"Perfil do vendedor: {e}"}, 502
+    info = get_rate(HTTP_SESSION)
+    taxa = 1.0 / info["cny_brl"] if info["cny_brl"] else None
+    try:
+        res = gd.seller_items(
+            uid, page=page, group_id=grupo or None, group_name=grupo_nome or None,
+            taxa=taxa, seller=prof,
+        )
+    except gd.GoofishError as e:
+        return {"error": f"Anuncios do vendedor: {e}", "seller": prof, "catalogo": _catalogo_info(uid)}, 502
+    itens = guardar(res.get("itens") or [])
+    for it in itens:
+        it["seller_id"] = uid
+        if not it.get("loja"):
+            it["loja"] = prof.get("nick") or ""
+        if not it.get("avatar_vendedor"):
+            it["avatar_vendedor"] = prof.get("avatar") or ""
+    grupos = res.get("groups") or []
+    if grupos:
+        with SELLER_LOCK:
+            _SELLER_GROUPS[uid] = grupos
+    elif not grupo:
+        with SELLER_LOCK:
+            grupos = _SELLER_GROUPS.get(uid, [])
+    else:
+        with SELLER_LOCK:
+            grupos = _SELLER_GROUPS.get(uid, [])
+    return {
+        "seller": prof,
+        "itens": itens,
+        "page": page,
+        "has_more": bool(res.get("has_more")),
+        "max_page": gd.SELLER_MAX_PAGE,
+        "total": res.get("total") if res.get("total") is not None else prof.get("items_total"),
+        "groups": grupos,
+        "grupo_atual": grupo,
+        "catalogo": _catalogo_info(uid),
+        "cny_brl": info.get("cny_brl"),
+        "fonte": "goofish",
+        "login_required": False,
+    }, 200
+
+
+def do_seller_sync(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    raw = str(payload.get("id") or payload.get("seller_id") or payload.get("url") or "").strip()
+    uid = _extrair_seller_id(raw)
+    if not uid:
+        return {"error": "Informe o id ou link do vendedor."}, 400
+    pages = payload.get("pages") or payload.get("paginas") or 1
+    reset = bool(payload.get("reset"))
+    grupo = payload.get("grupo") or payload.get("group_id")
+    grupo_nome = payload.get("grupo_nome") or payload.get("group_name")
+    try:
+        res = _sync_seller(uid, pages=pages, reset=reset, group_id=grupo, group_name=grupo_nome)
+    except gd.GoofishError as e:
+        return {"error": str(e)}, 502
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"Erro ao sincronizar: {e}"}, 500
+    return {"ok": True, "resultado": res, "catalogo": _catalogo_info(uid)}, 200
+
+
+def _catalogo_seller_resumo(uid):
+    with SELLER_LOCK:
+        cat = _catalog_load()
+        s = cat["sellers"].get(str(uid))
+        if not s:
+            return None
+        out = {k: v for k, v in s.items() if k not in ("sync", "sync_grupos", "added_at", "profile_at")}
+        out["seller_id"] = str(uid)
+        out["added_at"] = s.get("added_at")
+        out["sync"] = dict(s.get("sync") or {})
+        out["sync_grupos"] = dict(s.get("sync_grupos") or {})
+        out["cached_items"] = sum(1 for it in cat["items"].values() if str(it.get("seller_id") or "") == str(uid))
+        return out
+
+
+def do_catalog_sellers(params=None):
+    with SELLER_LOCK:
+        cat = _catalog_load()
+        sellers = []
+        counts = {}
+        for it in cat["items"].values():
+            sid = str(it.get("seller_id") or "")
+            counts[sid] = counts.get(sid, 0) + 1
+        for uid, s in cat["sellers"].items():
+            out = {k: v for k, v in s.items() if k not in ("sync", "sync_grupos", "added_at", "profile_at")}
+            out["seller_id"] = str(uid)
+            out["added_at"] = s.get("added_at")
+            out["sync"] = dict(s.get("sync") or {})
+            out["sync_grupos"] = dict(s.get("sync_grupos") or {})
+            out["cached_items"] = counts.get(str(uid), 0)
+            sellers.append(out)
+        sellers.sort(key=lambda x: -(float(x.get("added_at") or 0)))
+        return {
+            "vendedores": sellers,
+            "total_vendedores": len(sellers),
+            "total_itens": len(cat["items"]),
+        }, 200
+
+
+def do_catalog_import(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    bruto = []
+    if isinstance(payload.get("ids"), list):
+        bruto = [str(x) for x in payload["ids"]]
+    elif payload.get("id") or payload.get("seller_id"):
+        bruto = [str(payload.get("id") or payload.get("seller_id"))]
+    elif payload.get("texto"):
+        bruto = re.split(r"[\s,;]+", str(payload.get("texto")))
+    tokens = []
+    for t in bruto:
+        t = t.strip()
+        if t and t not in tokens:
+            tokens.append(t)
+    if not tokens:
+        return {"error": "Informe um ou mais links/ids de vendedores."}, 400
+    if len(tokens) > 20:
+        tokens = tokens[:20]
+    pages = max(1, min(int(payload.get("pages") or payload.get("paginas") or 1), 5))
+    adicionados, erros = [], []
+    for raw in tokens:
+        uid = _extrair_seller_id(raw)
+        if not uid:
+            erros.append({"entrada": raw[:120], "erro": "id/link de vendedor invalido"})
+            continue
+        try:
+            res = _sync_seller(uid, pages=pages, reset=False)
+            prof = _seller_profile(uid)
+            adicionados.append(
+                {
+                    "seller_id": uid,
+                    "nick": prof.get("nick") or "",
+                    "items_total": prof.get("items_total"),
+                    "added": res.get("adicionados", 0),
+                    "catalogo": _catalogo_info(uid),
+                }
+            )
+        except Exception as e:  # noqa: BLE001
+            erros.append({"entrada": raw[:120], "seller_id": uid, "erro": str(e)[:200]})
+    return {"ok": bool(adicionados), "adicionados": adicionados, "erros": erros}, 200
+
+
+def do_catalog_remove(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    uid = _extrair_seller_id(payload.get("id") or payload.get("seller_id") or "")
+    if not uid:
+        return {"error": "Informe o id do vendedor."}, 400
+    with SELLER_LOCK:
+        cat = _catalog_load()
+        cat["sellers"].pop(uid, None)
+        removidos = [k for k, it in cat["items"].items() if str(it.get("seller_id") or "") == uid]
+        for k in removidos:
+            cat["items"].pop(k, None)
+        _catalog_save()
+    return {"ok": True, "seller_id": uid, "itens_removidos": len(removidos)}, 200
+
+
+def _texto_busca_item(it):
+    partes = [str(it.get("titulo") or ""), str(it.get("descricao") or ""), str(it.get("loja") or "")]
+    for t in it.get("tags") or []:
+        partes.append(str(t))
+    return " ".join(partes).lower()
+
+
+def do_catalog_search(params):
+    q = (params.get("q") or [""])[0].strip()
+    seller_raw = (params.get("seller") or params.get("seller_id") or params.get("vendedor") or [""])[0].strip()
+    uid = _extrair_seller_id(seller_raw) if seller_raw else ""
+    try:
+        page = max(1, int((params.get("page") or ["1"])[0]))
+    except ValueError:
+        page = 1
+    try:
+        limit = max(1, min(int((params.get("limit") or ["24"])[0]), 60))
+    except ValueError:
+        limit = 24
+    pmin = _float_ou_none((params.get("min") or [""])[0])
+    pmax = _float_ou_none((params.get("max") or [""])[0])
+    sort = (params.get("sort") or ["relevance"])[0].strip()
+    tokens = [t for t in re.split(r"\s+", q.lower()) if t]
+    with SELLER_LOCK:
+        cat = _catalog_load()
+        todos = list(cat["items"].values())
+        sellers_total = len(cat["sellers"])
+    filtrados = []
+    for it in todos:
+        sid = str(it.get("seller_id") or "")
+        if uid and sid != uid:
+            continue
+        preco = float(it.get("preco_cny") or 0)
+        if pmin is not None and preco < pmin:
+            continue
+        if pmax is not None and preco > pmax:
+            continue
+        if tokens:
+            txt = _texto_busca_item(it)
+            if not all(t in txt for t in tokens):
+                continue
+        filtrados.append(it)
+    if sort == "price":
+        filtrados.sort(key=lambda x: float(x.get("preco_cny") or 0))
+    elif sort == "-price":
+        filtrados.sort(key=lambda x: -float(x.get("preco_cny") or 0))
+    elif sort in ("new", "recent", "added"):
+        filtrados.sort(key=lambda x: -float(x.get("_first_seen") or 0))
+    else:
+        # relevancia simples: titulo contem o termo inteiro primeiro, depois mais recente
+        if q:
+            ql = q.lower()
+            filtrados.sort(
+                key=lambda x: (
+                    0 if ql in str(x.get("titulo") or "").lower() else 1,
+                    -float(x.get("_first_seen") or 0),
+                )
+            )
+        else:
+            filtrados.sort(key=lambda x: -float(x.get("_first_seen") or 0))
+    total = len(filtrados)
+    start = (page - 1) * limit
+    pagina = filtrados[start : start + limit]
+    info = get_rate(HTTP_SESSION)
+    itens = []
+    for it in pagina:
+        it2 = {k: v for k, v in it.items() if not k.startswith("_")}
+        if not it2.get("compra"):
+            compra.enriquecer(it2)
+        itens.append(it2)
+    return {
+        "query": q,
+        "itens": itens,
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "has_more": start + limit < total,
+        "fonte": "catalogo",
+        "cny_brl": info.get("cny_brl"),
+        "catalogo": {"vendedores": sellers_total, "itens": len(todos)},
+        "vendedor": uid or None,
+    }, 200
+
+
+def _float_ou_none(v):
+    try:
+        s = str(v or "").strip().replace(",", ".")
+        if not s:
+            return None
+        n = float(s)
+        return n if n >= 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 def do_message(payload):
@@ -1487,8 +2103,39 @@ def _alerts_load():
 
 
 def _alerts_save(alertas):
+    limpos = [a for a in (alertas or []) if isinstance(a, dict)]
+    limpos.sort(key=lambda a: int(a.get("ts") or 0), reverse=True)
     with WATCH_LOCK:
-        _arquivo_json_save(WATCH_ALERTS_FILE, alertas[-100:])
+        _arquivo_json_save(WATCH_ALERTS_FILE, limpos[:100])
+
+
+def _webhook_url_valida(url):
+    u = str(url or "").strip()[:500]
+    if not u:
+        return ""
+    try:
+        p = urllib.parse.urlparse(u)
+    except ValueError:
+        return ""
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return ""
+    return u
+
+
+def _sanitizar_watch_itens(itens):
+    limpos = []
+    for it in (itens or [])[:50]:
+        if not isinstance(it, dict):
+            continue
+        oid = str(it.get("id") or "").strip()
+        if not oid:
+            continue
+        limpo = {"id": oid}
+        for k in ("titulo", "rotulo", "preco", "preco_base", "preco_versao", "versoes", "capacidades", "loja", "imagem", "condicao"):
+            if it.get(k) is not None:
+                limpo[k] = it[k]
+        limpos.append(limpo)
+    return limpos
 
 
 def _enviar_webhook(url, texto):
@@ -1705,7 +2352,7 @@ def _check_buscas_alvo(buscas=None, webhook=""):
     _watch_save(w)
     if alertas_novos:
         antigos = _alerts_load()
-        _alerts_save((alertas_novos + antigos)[:50])
+        _alerts_save(alertas_novos + antigos)
         if webhook:
             for a in alertas_novos:
                 _enviar_webhook(webhook, a["texto"])
@@ -1752,9 +2399,9 @@ def do_watchlist(params=None, payload=None):
         if acao in ("check", "verificar"):
             if isinstance(payload.get("itens"), list):
                 atual = _watch_load()
-                atual["itens"] = payload["itens"][:50]
-                if payload.get("webhook"):
-                    atual["webhook"] = str(payload.get("webhook"))
+                atual["itens"] = _sanitizar_watch_itens(payload["itens"])
+                if payload.get("webhook") is not None:
+                    atual["webhook"] = _webhook_url_valida(payload.get("webhook"))
                 _watch_save(atual)
             return check_watchlist(), 200
         if acao in ("ler", "clear-alerts"):
@@ -1764,26 +2411,20 @@ def do_watchlist(params=None, payload=None):
         if not isinstance(itens, list):
             return {"error": "Informe itens (lista)."}, 400
         atual = _watch_load()
-        limpos = []
-        for it in itens[:50]:
-            if not isinstance(it, dict):
-                continue
-            oid = str(it.get("id") or "").strip()
-            if not oid:
-                continue
-            limpo = {"id": oid}
-            for k in ("titulo", "rotulo", "preco", "preco_base", "preco_versao", "versoes", "loja", "imagem", "condicao"):
-                if it.get(k) is not None:
-                    limpo[k] = it[k]
-            limpos.append(limpo)
+        limpos = _sanitizar_watch_itens(itens)
         try:
             intervalo = int(payload.get("intervalo") or atual.get("intervalo") or WATCH_INTERVAL)
         except (TypeError, ValueError):
             intervalo = atual.get("intervalo") or WATCH_INTERVAL
+        webhook_val = (
+            _webhook_url_valida(payload.get("webhook"))
+            if payload.get("webhook") is not None
+            else (atual.get("webhook") or "")
+        )
         atual.update(
             {
                 "itens": limpos,
-                "webhook": str(payload.get("webhook") if payload.get("webhook") is not None else atual.get("webhook") or "")[:500],
+                "webhook": webhook_val,
                 "intervalo": max(60, min(intervalo, 86400)),
             }
         )
@@ -1802,17 +2443,22 @@ def do_watchlist(params=None, payload=None):
 
 def _watch_bg_loop():
     time.sleep(20)
+    ultimo_buscas = 0.0
     while True:
         try:
             w = _watch_load()
+            try:
+                intervalo = max(60, int(w.get("intervalo") or WATCH_INTERVAL or 1200))
+            except (TypeError, ValueError):
+                intervalo = 1200
+            agora = time.time()
             itens = w.get("itens") or []
-            if itens:
-                try:
-                    intervalo = int(w.get("intervalo") or WATCH_INTERVAL or 1200)
-                except (TypeError, ValueError):
-                    intervalo = 1200
-                if time.time() - int(w.get("ultimo_check") or 0) >= max(60, intervalo):
-                    check_watchlist(itens)
+            if itens and agora - int(w.get("ultimo_check") or 0) >= intervalo:
+                check_watchlist(itens)
+            buscas = w.get("buscas") or []
+            if buscas and agora - ultimo_buscas >= intervalo:
+                ultimo_buscas = agora
+                _check_buscas_alvo(buscas)
         except Exception:  # noqa: BLE001
             pass
         time.sleep(30)
@@ -1869,6 +2515,9 @@ def do_image_search(payload):
 
 def do_status(params=None):
     st = gd.status()
+    with SELLER_LOCK:
+        cat = _catalog_load()
+        cat_info = {"vendedores": len(cat.get("sellers") or {}), "itens": len(cat.get("items") or {})}
     return {
         "goofish": st,
         "busca": "goofish" if st.get("direct_available") else "hubbuy",
@@ -1876,6 +2525,8 @@ def do_status(params=None):
         "feed": "goofish",
         "detalhe": "goofish" if st.get("direct_available") else "foto_principal",
         "mensagem": "goofish_im" if st.get("direct_available") else "deep_link",
+        "vendedores": "goofish_anonimo",
+        "catalogo": cat_info,
     }, 200
 
 
@@ -1926,13 +2577,39 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    MAX_POST_BYTES = 6 * 1024 * 1024
+
+    def _origem_permitida(self):
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        try:
+            po = urllib.parse.urlparse(origin)
+            ohost = (po.hostname or "").lower()
+            host_hdr = (self.headers.get("Host") or "").strip()
+            hhost = (urllib.parse.urlparse("//" + host_hdr).hostname or "").lower()
+        except ValueError:
+            return False
+        if not ohost:
+            return False
+        if ohost == hhost:
+            return True
+        loopbacks = {"127.0.0.1", "localhost", "::1"}
+        return ohost in loopbacks and hhost in loopbacks
+
     def do_POST(self):  # noqa: N802
+        if not self._origem_permitida():
+            return self._json({"error": "origem não permitida"}, 403)
         parsed = urllib.parse.urlparse(self.path)
         path = urllib.parse.unquote(parsed.path)
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
-            length = 0
+            return self._json({"error": "Content-Length inválido"}, 400)
+        if length < 0:
+            return self._json({"error": "Content-Length inválido"}, 400)
+        if length > self.MAX_POST_BYTES:
+            return self._json({"error": "Requisição muito grande"}, 413)
         raw = self.rfile.read(length) if length > 0 else b"{}"
         try:
             payload = json.loads(raw.decode("utf-8") or "{}")
@@ -1959,6 +2636,24 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/sellers":
             try:
                 obj, status = do_sellers(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/seller/sync":
+            try:
+                obj, status = do_seller_sync(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/catalog/import":
+            try:
+                obj, status = do_catalog_import(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/catalog/remove":
+            try:
+                obj, status = do_catalog_remove(payload)
             except Exception as e:  # noqa: BLE001
                 obj, status = {"error": f"Erro interno: {e}"}, 500
             return self._json(obj, status)
@@ -1989,7 +2684,10 @@ class Handler(BaseHTTPRequestHandler):
             "/api/link": do_link,
             "/api/watchlist": do_watchlist,
             "/api/status": do_status,
-            "/api/rate": lambda _p: (get_rate(bg.requests.Session()), 200),
+            "/api/rate": lambda _p: (get_rate(HTTP_SESSION), 200),
+            "/api/seller": do_seller,
+            "/api/catalog/sellers": do_catalog_sellers,
+            "/api/catalog/search": do_catalog_search,
         }
         if path in rotas:
             try:

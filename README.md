@@ -59,6 +59,41 @@ Variáveis: `GOOFISH_COOKIES`, `GOOFISH_PROXY`, `GOOFISH_BROWSER=1` (chamadas pe
 `GOOFISH_FORCE_DIRECT=1`.
 
 
+## Vendedores do Goofish + catálogo local (sem login)
+
+O Goofish expõe **perfil e anúncios de qualquer vendedor sem pedir login** (os endpoints de
+vendedor não passam pelo risco RGV587 da busca). O app usa isso na aba **🏪 Vendedores**:
+
+- **Adicionar vendedor** por link `goofish.com/personal?userId=…`, link de anúncio ou ID numérico.
+  O perfil (nome, avatar, bio, seguidores, avaliações, nota de confiabilidade) e os anúncios são
+  baixados direto do `goofish.com`.
+- **Ver anúncios ao vivo** com paginação (20 por página; o Goofish libera até **50 páginas = 1.000
+  anúncios** por vendedor/grupo sem login) e filtro pelos **grupos/coleções** do vendedor (ex.:
+  “鱼竿”, “在售”, “已售出”).
+- **Importar para o catálogo local**: guarda os anúncios em `~/.cache/goofish-br/sellers_catalog.json`
+  para **buscar em todos os vendedores importados** por texto (PT/EN/中文 no título), preço,
+  vendedor e ordenação — e o catálogo também aparece no app offline.
+- **Sincronizar mais**: baixa +100 anúncios por clique (ou recalcula do zero) até o limite de 50
+  páginas; o progresso fica salvo por vendedor.
+- No modal de qualquer anúncio, os botões **“🏪 Ver catálogo completo do vendedor”** e
+  **“＋ Importar p/ catálogo local”** fazem o mesmo a partir do `seller_id` do anúncio.
+
+### O que funciona direto no Goofish sem conta
+
+| Recurso | Sem login | Observação |
+|---|---|---|
+| Perfil do vendedor | ✅ | `mtop.idle.web.user.page.head` |
+| Anúncios do vendedor (paginado + grupos) | ✅ | `mtop.idle.web.xyh.item.list` (máx. 20/página, 50 páginas/grupo) |
+| Feed da home | ✅ página 1 | página 2+ pede login |
+| Contagem e sugestões | ✅ | sugestões em `items[].suggest` |
+| Detalhe/fotos do anúncio | ✅ | `idle.awesome.detail` / `idle.item.info` |
+| Busca oficial por palavra-chave | ❌ direto | responde `RGV587` sem sessão; o app usa o Hubbuy como fonte anônima |
+| Similares oficiais | ❌ | precisa de login; o app usa variações no Hubbuy |
+
+Rotas novas: `GET /api/seller?id=&page=&grupo=`, `POST /api/seller/sync` `{id, pages, reset}`,
+`GET /api/catalog/sellers`, `GET /api/catalog/search?q=&seller=&min=&max=&sort=&page=`,
+`POST /api/catalog/import` `{texto|id|ids, pages}`, `POST /api/catalog/remove` `{id}`.
+
 ## Recursos avancados (novos)
 
 - **Filtro por capacidade** (256GB / 512GB / 1TB / 2TB) e ordenacao **Oportunidades** (preco vs mediana, com selo “▼ X%”). Quando o filtro de capacidade esta ativo, os cards mostram o **preco daquela versao**.
