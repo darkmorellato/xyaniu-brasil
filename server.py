@@ -578,6 +578,25 @@ _CSSBUY_BROWSER_LOCK = threading.Lock()
 _CSSBUY_BROWSER_TTL = 600.0
 _CSSBUY_INGEST = {"ts": 0.0, "itens": [], "href": ""}
 _CSSBUY_INGEST_LOCK = threading.Lock()
+_CSSBUY_SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".config", "goofish-br", "cssbuy_settings.json")
+
+
+def _cssbuy_settings_load():
+    data = _arquivo_json_load(_CSSBUY_SETTINGS_FILE, {})
+    return {"auto_browser": bool(data.get("auto_browser", False))}
+
+
+def _cssbuy_settings_public():
+    return {**_cssbuy_settings_load(), "arquivo": _CSSBUY_SETTINGS_FILE}
+
+
+def do_cssbuy_settings(payload=None):
+    payload = payload if isinstance(payload, dict) else {}
+    atual = _cssbuy_settings_load()
+    if "auto_browser" in payload:
+        atual["auto_browser"] = bool(payload.get("auto_browser"))
+    _arquivo_json_save(_CSSBUY_SETTINGS_FILE, atual)
+    return {"ok": True, "settings": {**atual, "arquivo": _CSSBUY_SETTINGS_FILE}}, 200
 
 
 def _cssbuy_profile_dir():
@@ -674,18 +693,16 @@ def _fetch_cssbuy_browser(termo, page=1, timeout=115):
         with _CSSBUY_INGEST_LOCK:
             _CSSBUY_INGEST["ts"] = min(float(_CSSBUY_INGEST.get("ts") or 0), start_ts)
             _CSSBUY_INGEST["itens"] = []
-        # usa uma cópia limpa do perfil a cada busca: evita SingletonLock e estado "sujo" do Turnstile
-        tmp_profile = tempfile.mkdtemp(prefix="goofish-cssbuy-profile-")
-        try:
-            shutil.copytree(
-                _cssbuy_profile_dir(), tmp_profile, dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns("Singleton*", "*.lock", "lockfile"),
-            )
-        except Exception:  # noqa: BLE001
-            pass
+        # perfil persistente: mantém cf_clearance/cookies após a verificação (menos desafios nas próximas)
+        profile_dir = _cssbuy_profile_dir()
+        for lockname in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+            try:
+                os.unlink(os.path.join(profile_dir, lockname))
+            except OSError:
+                pass
         args = [
             exe,
-            f"--user-data-dir={tmp_profile}",
+            f"--user-data-dir={profile_dir}",
             f"--disable-extensions-except={ext}",
             f"--load-extension={ext}",
             "--no-sandbox",
@@ -698,7 +715,6 @@ def _fetch_cssbuy_browser(termo, page=1, timeout=115):
         try:
             proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         except Exception as e:  # noqa: BLE001
-            shutil.rmtree(tmp_profile, ignore_errors=True)
             _provider_fail("cssbuy", f"não foi possível abrir o Chromium: {e}", limite=9999)
             return []
         captured = []
@@ -721,7 +737,11 @@ def _fetch_cssbuy_browser(termo, page=1, timeout=115):
                     proc.kill()
                 except Exception:  # noqa: BLE001
                     pass
-            shutil.rmtree(tmp_profile, ignore_errors=True)
+            for lockname in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+                try:
+                    os.unlink(os.path.join(profile_dir, lockname))
+                except OSError:
+                    pass
         if captured:
             with PROVIDER_LOCK:
                 _CSSBUY_BROWSER_CACHE[key] = (time.time(), captured)
@@ -735,9 +755,12 @@ def _fetch_cssbuy_browser(termo, page=1, timeout=115):
         _CSSBUY_BROWSER_LOCK.release()
 
 
-def _fetch_cssbuy(termo, page=1, timeout=35):
+def _fetch_cssbuy(termo, page=1, timeout=35, force_browser=False):
     """Busca no Xianyu usando a conta CSSBuy (se houver sessão salva).
-    Tenta a API direta; se o CSSBuy exigir verificação Cloudflare, usa o modo assistido no Chromium."""
+    Tenta a API direta; se o CSSBuy exigir verificação Cloudflare, só abre o Chromium quando:
+      - force_browser=True (botão explícito "Buscar no CSSBuy" / testar), ou
+      - auto_browser estiver ligado nas configurações do CSSBuy.
+    Assim buscas normais nunca abrem janela por conta própria."""
     if not cbp.has_session() or not _provider_disponivel("cssbuy"):
         return []
     t0 = time.time()
@@ -750,11 +773,14 @@ def _fetch_cssbuy(termo, page=1, timeout=35):
     except Exception as e:  # noqa: BLE001
         msg = str(e)
         if any(k in msg.lower() for k in ("cloudflare", "verification", "verifica", "turnstile")):
-            if os.environ.get("GOOFISH_CSSBUY_BROWSER", "1") != "0":
+            auto = _cssbuy_settings_load().get("auto_browser", False)
+            if (force_browser or auto) and os.environ.get("GOOFISH_CSSBUY_BROWSER", "1") != "0":
                 raw = _fetch_cssbuy_browser(termo, page, timeout=max(45, min(115, int(timeout) + 60)))
                 if raw:
                     _provider_ok("cssbuy", (time.time() - t0) * 1000)
                 return raw
+            _provider_fail("cssbuy", "verificação Cloudflare necessária — use o botão 'Buscar no CSSBuy' (abre o Chromium uma vez)", limite=9999)
+            return []
         _provider_fail("cssbuy", msg[:120], limite=5)
         return []
     if raw:
@@ -2612,6 +2638,7 @@ def do_cssbuy_status(params=None):
     return {
         **st, "login_rodando": running, "saude": ok, "extensao_vista": ext_vista,
         "extensao_ping_idade_s": ping_idade, "ultimo_resultado_idade_s": res_idade, "ultimos_itens": n_itens,
+        "auto_browser": _cssbuy_settings_load().get("auto_browser", False),
     }, 200
 
 
@@ -2654,7 +2681,7 @@ def do_cssbuy_test(payload=None):
         return {"error": "CSSBuy não conectado. Faça o login pelo ⚙ primeiro."}, 400
     q = " ".join(str(payload.get("q") or "llano散热器v12").split())[:100]
     try:
-        itens = _fetch_cssbuy(q, 1, timeout=35)
+        itens = _fetch_cssbuy(q, 1, timeout=35, force_browser=True)
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": f"Falha no teste CSSBuy: {e}"}, 502
     if itens:
@@ -2670,6 +2697,41 @@ def do_cssbuy_test(payload=None):
     with PROVIDER_LOCK:
         motivo = (PROVIDER_HEALTH.get("cssbuy") or {}).get("motivo") or "sem resultados (verifique a sessão ou tente outro termo)"
     return {"ok": False, "q": q, "error": motivo}, 200
+
+
+def do_cssbuy_search(payload=None):
+    """Busca explícita no CSSBuy (botão 🏪 Buscar no CSSBuy): abre o Chromium com verificação
+    se o Cloudflare exigir, captura os anúncios do Xianyu e devolve prontos para entrar na grade."""
+    payload = payload if isinstance(payload, dict) else {}
+    if not cbp.has_session():
+        return {"error": "CSSBuy não conectado. Faça o login pelo ⚙ primeiro."}, 400
+    q = " ".join(str(payload.get("q") or "").split())[:120]
+    if not q:
+        return {"error": "Informe o termo de busca."}, 400
+    try:
+        raw = _fetch_cssbuy(q, 1, timeout=35, force_browser=True)
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"CSSBuy: {e}"}, 502
+    if not raw:
+        with PROVIDER_LOCK:
+            motivo = (PROVIDER_HEALTH.get("cssbuy") or {}).get("motivo") or "sem resultados (verificação não concluída ou busca vazia)"
+        return {"ok": False, "error": motivo}, 200
+    info = get_rate(HTTP_SESSION)
+    taxa = 1.0 / info["cny_brl"] if info.get("cny_brl") else None
+    itens = guardar(build_items(raw, taxa, None, None))
+    for it in itens:
+        it.setdefault("fonte", "cssbuy")
+    return {
+        "ok": True,
+        "query": q,
+        "itens": itens,
+        "total": len(itens),
+        "fonte": "cssbuy",
+        "fontes_usadas": ["cssbuy"],
+        "cny_brl": info.get("cny_brl"),
+        "has_more": False,
+        "termos": [],
+    }, 200
 
 
 # ---------------------------------------------------------------------------
@@ -3581,6 +3643,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/cssbuy/test":
             try:
                 obj, status = do_cssbuy_test(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/cssbuy/search":
+            try:
+                obj, status = do_cssbuy_search(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/cssbuy/settings":
+            try:
+                obj, status = do_cssbuy_settings(payload)
             except Exception as e:  # noqa: BLE001
                 obj, status = {"error": f"Erro interno: {e}"}, 500
             return self._json(obj, status)

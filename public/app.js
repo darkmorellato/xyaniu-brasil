@@ -1609,6 +1609,7 @@
 
   function renderSearchData(data, reset, my) {
     if (data.cny_brl) state.cnyBrl = data.cny_brl;
+    state.consultaUsada = data.consulta_usada || data.consulta_traduzida || state.query;
     state.terms = data.termos || [];
     const prep = prepareItemsForRanking((data.itens || []).slice());
     state.duplicados = prep.duplicados;
@@ -3385,6 +3386,9 @@ ${url}`, "Link do anúncio copiado!");
             <button type="button" class="btn btn-soft btn-sm" data-cssbuy-status>Atualizar status</button>
             <button type="button" class="btn btn-soft btn-sm danger" data-cssbuy-logout hidden>Desconectar</button>
           </div>
+          <label class="check-row-item" style="margin-top:8px" title="Desligado (padrão): buscas normais nunca abrem janela. O Chromium só abre no botão 🏪 Buscar no CSSBuy ou 🔎 Testar. Ligado: abre sozinho quando o Hubbuy falhar e o CSSBuy exigir verificação.">
+            <input type="checkbox" id="cssbuy-auto" /> Abrir o Chromium automaticamente quando o CSSBuy exigir verificação (senão, só no botão 🏪 Buscar no CSSBuy)
+          </label>
         </div>
       </div>`,
       true
@@ -3412,6 +3416,8 @@ ${url}`, "Link do anúncio copiado!");
       if (out) out.hidden = !st.conectado;
       const loginBtn = $("[data-cssbuy-login]");
       if (loginBtn) loginBtn.disabled = !!st.conectado || !!st.login_rodando;
+      const auto = $("#cssbuy-auto");
+      if (auto) auto.checked = !!st.auto_browser;
       if (st.login_rodando) setTimeout(refreshCssbuyStatus, 3000);
     } catch (e) {
       el.textContent = `Erro ao consultar CSSBuy: ${e.message}`;
@@ -3428,6 +3434,84 @@ ${url}`, "Link do anúncio copiado!");
       refreshCssbuyStatus();
     } catch (e) {
       toast(`CSSBuy: ${e.message}`);
+    }
+  }
+
+  async function saveCssbuyAuto(checked) {
+    try {
+      const res = await fetch("/api/cssbuy/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ auto_browser: !!checked }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      toast(checked ? "CSSBuy abrirá o Chromium automaticamente quando precisar" : "CSSBuy só abrirá o Chromium no botão 🏪 Buscar no CSSBuy");
+      refreshCssbuyStatus();
+    } catch (e) {
+      toast(`CSSBuy: ${e.message}`);
+    }
+  }
+
+  async function cssbuySearchExplicit() {
+    if (state.view !== "search" || !state.query) return toast("Faça uma busca primeiro");
+    const btn = $("#cssbuy-search-btn");
+    const old = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "🏪 Buscando no CSSBuy…";
+    }
+    const q = state.consultaUsada || state.query;
+    const prevStatus = els.status.innerHTML;
+    const prevHidden = els.status.hidden;
+    setStatus(
+      `🏪 <b>Buscando no CSSBuy</b> (“${esc(q)}”)… Se abrir uma janela do Chromium com “human verification”, clique na verificação; o resultado volta sozinho para o projeto.`
+    );
+    try {
+      const res = await fetch("/api/cssbuy/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ q }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      if (!data.ok) throw new Error(data.error || "CSSBuy não retornou anúncios");
+      const existentes = new Set(state.items.map((x) => String(x.id)));
+      const novosRaw = (data.itens || []).filter((x) => x && !existentes.has(String(x.id)));
+      remember(data.itens || []);
+      if (!novosRaw.length) {
+        setStatus(`🏪 <b>CSSBuy:</b> ${data.total || 0} anúncio(s) encontrado(s), mas todos já estavam na lista atual.`);
+        toast("CSSBuy: anúncios já estavam na lista");
+        return;
+      }
+      const prep = prepareItemsForRanking([...state.items, ...novosRaw]);
+      state.items = remember(prep.items);
+      state.duplicados = (state.duplicados || 0) + prep.duplicados;
+      medianas = calcMedianas(state.items);
+      medianPrice = medianas.geral;
+      for (const it of state.items) it.compra = scoreCompra(it);
+      const f = state.filters;
+      if (f.sort === "best" || f.sort === "best_ai") state.items.sort((a, b) => finalScore(b) - finalScore(a) || precoExibicao(a) - precoExibicao(b));
+      else if (f.sort === "price" || f.sort === "-price") {
+        const dir = f.sort === "price" ? 1 : -1;
+        state.items.sort((a, b) => dir * (precoExibicao(a) - precoExibicao(b)));
+      }
+      els.grid.innerHTML = state.items.map(cardHtml).join("");
+      syncCompareButtons();
+      translateCards();
+      applyTrustedFilter();
+      applyAiFilters();
+      setStatus(`🏪 <b>CSSBuy:</b> +${novosRaw.length} anúncio(s) do Xianyu adicionado(s) a esta busca (total ${state.items.length} na página).`);
+      toast(`CSSBuy: +${novosRaw.length} anúncio(s)!`);
+    } catch (e) {
+      if (els.status.hidden && !prevHidden) els.status.hidden = false;
+      setStatus(`🏪 <b>CSSBuy:</b> ${esc(e.message)}. A busca normal continua disponível.`, "error");
+      toast(`CSSBuy: ${e.message}`);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = old;
+      }
     }
   }
 
@@ -4113,6 +4197,10 @@ ${url}`, "Link do anúncio copiado!");
       toggleDigestDaily(!!e.target.checked);
       return;
     }
+    if (e.target.id === "cssbuy-auto") {
+      saveCssbuyAuto(!!e.target.checked);
+      return;
+    }
     if (e.target.id !== "ai-provider-preset") return;
     const preset = AI_PRESETS[e.target.value];
     if (!preset) return;
@@ -4195,6 +4283,7 @@ ${url}`, "Link do anúncio copiado!");
     if (aiQueryBtn) return goSearch(aiQueryBtn.dataset.aiQuery, null, { keepAiExclude: true });
     const aiOpenBtn = t.closest("[data-ai-open]");
     if (aiOpenBtn) return openItem(findItem(aiOpenBtn.dataset.aiOpen));
+    if (t.closest("#cssbuy-search-btn")) return cssbuySearchExplicit();
     if (t.closest("[data-cssbuy-login]")) return cssbuyLoginStart();
     if (t.closest("[data-cssbuy-test]")) return cssbuyTestSearch();
     if (t.closest("[data-cssbuy-status]")) return refreshCssbuyStatus();

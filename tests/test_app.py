@@ -1580,14 +1580,21 @@ class CSSBuyProvedor(unittest.TestCase):
         self._old = cbp.SESSION_FILE
         cbp.SESSION_FILE = __import__("pathlib").Path(self.tmp)
         cbp._CACHE.clear()
+        self._old_settings = server._CSSBUY_SETTINGS_FILE
+        self.settings_tmp = "/tmp/goofish_br_test_cssbuy_settings.json"
+        if os.path.exists(self.settings_tmp):
+            os.unlink(self.settings_tmp)
+        server._CSSBUY_SETTINGS_FILE = self.settings_tmp
         for h in server.PROVIDER_HEALTH.values():
             h.update({"ok": True, "fails": 0, "circuit_until": 0, "motivo": ""})
 
     def tearDown(self):
         self.cbp.SESSION_FILE = self._old
         self.cbp._CACHE.clear()
-        if os.path.exists(self.tmp):
-            os.unlink(self.tmp)
+        server._CSSBUY_SETTINGS_FILE = self._old_settings
+        for f in (self.tmp, self.settings_tmp):
+            if os.path.exists(f):
+                os.unlink(f)
         for h in server.PROVIDER_HEALTH.values():
             h.update({"ok": True, "fails": 0, "circuit_until": 0, "motivo": ""})
 
@@ -1716,7 +1723,7 @@ class CSSBuyProvedor(unittest.TestCase):
         ) as popen, mock.patch.object(
             server.cbp, "search", side_effect=self.cbp.CSSBuyError("CSSBuy respondeu: Cloudflare verification failed")
         ):
-            out = server._fetch_cssbuy("llano散热器v12", 1, timeout=30)
+            out = server._fetch_cssbuy("llano散热器v12", 1, timeout=30, force_browser=True)
         self.assertEqual(out, esperado)
         args = popen.call_args.args[0]
         self.assertTrue(any("--load-extension=" in a and "cssbuy_ext" in a for a in args))
@@ -1730,9 +1737,43 @@ class CSSBuyProvedor(unittest.TestCase):
         ) as popen2, mock.patch.object(
             server.cbp, "search", side_effect=self.cbp.CSSBuyError("Cloudflare verification failed")
         ):
-            out2 = server._fetch_cssbuy("llano散热器v12", 1, timeout=30)
+            out2 = server._fetch_cssbuy("llano散热器v12", 1, timeout=30, force_browser=True)
         self.assertEqual(out2, esperado)
         self.assertFalse(popen2.called)
+
+    def test_cssbuy_sem_auto_nao_abre_navegador(self):
+        self.cbp.SESSION_FILE.write_text(json.dumps({"token": "tok", "cookies": []}), encoding="utf-8")
+        server._CSSBUY_BROWSER_CACHE.clear()
+        with mock.patch.dict(os.environ, {"GOOFISH_CSSBUY_BROWSER": "1"}), mock.patch.object(
+            server.cbp, "search", side_effect=self.cbp.CSSBuyError("Cloudflare verification failed")
+        ), mock.patch.object(server, "_fetch_cssbuy_browser") as nav:
+            out = server._fetch_cssbuy("llano散热器v12", 1, timeout=30)
+        self.assertEqual(out, [])
+        self.assertFalse(nav.called)
+        self.assertIn("Buscar no CSSBuy", server.PROVIDER_HEALTH["cssbuy"]["motivo"])
+        # ligando auto_browser nas configurações, passa a abrir
+        obj, st = server.do_cssbuy_settings({"auto_browser": True})
+        self.assertEqual((st, obj["settings"]["auto_browser"]), (200, True))
+        server._CSSBUY_BROWSER_CACHE.clear()
+        with mock.patch.dict(os.environ, {"GOOFISH_CSSBUY_BROWSER": "1"}), mock.patch.object(
+            server.cbp, "search", side_effect=self.cbp.CSSBuyError("Cloudflare verification failed")
+        ), mock.patch.object(server, "_fetch_cssbuy_browser", return_value=[{"offerId": "1"}]) as nav2:
+            out2 = server._fetch_cssbuy("llano散热器v12", 1, timeout=30)
+        self.assertEqual(out2, [{"offerId": "1"}])
+        self.assertTrue(nav2.called)
+
+    def test_endpoint_cssbuy_search_explicito(self):
+        self.cbp.SESSION_FILE.write_text(json.dumps({"token": "tok", "cookies": []}), encoding="utf-8")
+        raw = [{"offerId": "1110000000123", "title": "Llano V12 CSSBuy", "price": "168", "platform": "xianyu", "image": "", "storeName": "Loja"}]
+        with mock.patch.object(server, "_fetch_cssbuy", return_value=raw) as fc, mock.patch.object(
+            server, "get_rate", return_value=COTACAO
+        ):
+            obj, st = server.do_cssbuy_search({"q": "llano v12"})
+        self.assertEqual(st, 200, obj)
+        self.assertTrue(obj["ok"])
+        self.assertEqual(obj["itens"][0]["id"], "1110000000123")
+        self.assertEqual(fc.call_args.kwargs.get("force_browser"), True)
+        self.assertEqual(server.do_cssbuy_search({"q": ""})[1], 400)
 
     def test_endpoints_cssbuy_status_e_logout(self):
         with mock.patch.object(server.cbp, "public_status", return_value={"conectado": False, "token_hint": "", "usuario": ""}):

@@ -162,9 +162,14 @@ continuam vindo do Goofish/Hubbuy.
   só o token `css-token`, refresh token, device id e cookies ficam no seu computador.
 - **Como entra nas buscas:** o provedor usa a API interna do CSSBuy para Xianyu
   (`/api/v3/search/keyword` com `source=11` + polling `/api/v3/search/result`):
+  - **🏪 Buscar no CSSBuy** (botão na barra de filtros da busca): busca explícita — abre o Chromium
+    com a verificação Cloudflare (se exigida), captura os anúncios e **adiciona à grade atual**;
   - **fallback** quando Hubbuy/catálogo/AI não retornam nada (aparece `fonte: CSSBuy`);
   - **“Ampliar busca” (`similares=1`)**: soma os anúncios do CSSBuy aos do Hubbuy, com
     deduplicação por ID (`fontes_usadas: ["hubbuy", "cssbuy"]`).
+- **Sem janela automática:** por padrão (`auto_browser: false`) as buscas normais **nunca abrem
+  janela**; o Chromium só abre no botão 🏪 Buscar no CSSBuy ou 🔎 Testar busca CSSBuy. Se quiser que
+  abra sozinho quando o Hubbuy falhar, ligue o checkbox em ⚙ → CSSBuy (`POST /api/cssbuy/settings`).
 - **Status/desconectar:** `GET /api/cssbuy/status`, `POST /api/cssbuy/login/start`,
   `POST /api/cssbuy/logout`; o status aparece no ⚙ e em `/api/status`.
 - **Verificação Cloudflare/Turnstile:** a busca do Xianyu no CSSBuy exige um token Turnstile.
