@@ -35,6 +35,11 @@ AI_CONFIG_FILE = Path(
     os.environ.get("GOOFISH_AI_CONFIG")
     or (Path.home() / ".config" / "goofish-br" / "ai.json")
 )
+AI_USAGE_FILE = Path(
+    os.environ.get("GOOFISH_AI_USAGE")
+    or (Path.home() / ".config" / "goofish-br" / "ai_usage.json")
+)
+DAILY_LIMIT = int(os.environ.get("GOOFISH_AI_DAILY_LIMIT") or 300)
 ENV_KEYS = ("GOOFISH_AI_API_KEY", "OPENCODE_GO_API_KEY", "OPENCODE_API_KEY", "EXPLABS_API_KEY")
 # OpenCode Go exige um id de sessão estável por conversa/cliente.
 SESSION_ID = os.environ.get("GOOFISH_AI_SESSION", "") or f"ses_goofishbr_{uuid.uuid4().hex[:16]}"
@@ -121,6 +126,34 @@ def load_config() -> dict:
     }
 
 
+def _uso_hoje() -> int:
+    """Contador local de chamadas de IA por dia (controle de custo)."""
+    p = Path(AI_USAGE_FILE)
+    hoje = time.strftime("%Y-%m-%d")
+    try:
+        data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+        if data.get("dia") == hoje:
+            return int(data.get("chamadas") or 0)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+def _registrar_uso() -> int:
+    p = Path(AI_USAGE_FILE)
+    hoje = time.strftime("%Y-%m-%d")
+    with _LOCK:
+        n = _uso_hoje() + 1
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(p.suffix + ".tmp")
+            tmp.write_text(json.dumps({"dia": hoje, "chamadas": n}), encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception:  # noqa: BLE001
+            pass
+    return n
+
+
 def public_config() -> dict:
     cfg = load_config()
     key = cfg["api_key"]
@@ -132,6 +165,8 @@ def public_config() -> dict:
         "config_path": str(_config_file()),
         "default_base_url": DEFAULT_BASE_URL,
         "default_model": DEFAULT_MODEL,
+        "uso_hoje": _uso_hoje(),
+        "limite_diario": DAILY_LIMIT,
     }
 
 
@@ -222,6 +257,8 @@ def _chat(messages: list[dict], *, temperature: float = 0.1, max_tokens: int = 1
     key = cfg["api_key"]
     if not key:
         raise AIError("Chave de API não configurada. Abra ⚙ Configurações e cole sua chave do opencode-go.")
+    if DAILY_LIMIT > 0 and _uso_hoje() >= DAILY_LIMIT:
+        raise AIError(f"Limite diário de {DAILY_LIMIT} chamadas de IA atingido. Ajuste GOOFISH_AI_DAILY_LIMIT se precisar.")
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
     base_payload = {
         "model": cfg["model"],
@@ -280,6 +317,7 @@ def _chat(messages: list[dict], *, temperature: float = 0.1, max_tokens: int = 1
             content = str(content or "")
         except Exception as e:  # noqa: BLE001
             raise AIError("Resposta inesperada da API de IA.") from e
+        _registrar_uso()
         if parse_json:
             parsed = _extrair_json(content)
             return parsed, time.time() - started
@@ -530,6 +568,136 @@ def analisar(item: dict) -> dict:
         "pontos_positivos": _limpar_lista(parsed.get("pontos_positivos"), limite=6, tam=160),
         "riscos": _limpar_lista(parsed.get("riscos"), limite=6, tam=160),
         "perguntas_vendedor": _limpar_lista(parsed.get("perguntas_vendedor"), limite=6, tam=200),
+        "recomendacao": rec,
+        "justificativa": " ".join(str(parsed.get("justificativa") or "").split())[:400],
+    }
+    _cache_put(cache_key, out)
+    return out
+
+
+def comparar(itens: list[dict], q: str = "") -> dict:
+    """Compara 2-4 anúncios e recomenda o melhor (JSON)."""
+    limpos = [_sanitize_item(x, com_descricao=True) for x in (itens or []) if isinstance(x, dict)]
+    limpos = [x for x in limpos if x["id"]][:4]
+    if len(limpos) < 2:
+        raise AIError("Selecione ao menos 2 anúncios para comparar.")
+    import hashlib
+
+    sig = hashlib.sha1(json.dumps([limpos, q.lower()], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    cache_key = f"comparar:{load_config()['model']}:{sig}"
+    hit = _cache_get(cache_key)
+    if hit is not None:
+        return hit
+    sys_prompt = (
+        "Você compara anúncios reais do Goofish/Xianyu para um comprador brasileiro. "
+        "Responda SOMENTE JSON: "
+        '{"melhor_id": "...", "resumo": "...", "ranking": [{"id": "...", "posicao": 1, "motivo": "..."}], '
+        '"pros_contras": [{"id": "...", "pros": ["..."], "contras": ["..."]}], "alerta": "..."}. '
+        "Considere preço, condição, confiabilidade do vendedor, completude, riscos e adequação ao termo de busca. "
+        "Use apenas os dados fornecidos; não invente fatos. Tudo em português do Brasil, curto. "
+        "Todos os ids devem aparecer no ranking."
+    )
+    user_msg = json.dumps({"termo_busca": q, "anuncios": limpos}, ensure_ascii=False)
+    parsed, _ms = _chat(
+        [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
+        max_tokens=1600,
+        timeout=35.0,
+    )
+    if not isinstance(parsed, dict):
+        parsed = {}
+    valid = {x["id"] for x in limpos}
+    ranking = []
+    for r in parsed.get("ranking") or []:
+        if not isinstance(r, dict):
+            continue
+        iid = str(r.get("id") or "")
+        if iid not in valid or any(x["id"] == iid for x in ranking):
+            continue
+        try:
+            pos = int(r.get("posicao") or (len(ranking) + 1))
+        except (TypeError, ValueError):
+            pos = len(ranking) + 1
+        ranking.append({"id": iid, "posicao": max(1, pos), "motivo": " ".join(str(r.get("motivo") or "").split())[:240]})
+    ranking.sort(key=lambda x: x["posicao"])
+    pc = []
+    for p in parsed.get("pros_contras") or []:
+        if not isinstance(p, dict):
+            continue
+        iid = str(p.get("id") or "")
+        if iid not in valid:
+            continue
+        pc.append({
+            "id": iid,
+            "pros": _limpar_lista(p.get("pros"), limite=5, tam=140),
+            "contras": _limpar_lista(p.get("contras"), limite=5, tam=140),
+        })
+    melhor = str(parsed.get("melhor_id") or "")
+    if melhor not in valid:
+        melhor = ranking[0]["id"] if ranking else ""
+    out = {
+        "melhor_id": melhor,
+        "resumo": " ".join(str(parsed.get("resumo") or "").split())[:600],
+        "ranking": ranking,
+        "pros_contras": pc,
+        "alerta": " ".join(str(parsed.get("alerta") or "").split())[:300],
+    }
+    _cache_put(cache_key, out)
+    return out
+
+
+def analisar_vendedor(seller: dict, itens: list[dict] | None = None) -> dict:
+    """Resumo do vendedor por IA a partir do perfil público + amostra do catálogo."""
+    s = seller if isinstance(seller, dict) else {}
+    perfil = {
+        "seller_id": s.get("seller_id"),
+        "nick": s.get("nick"),
+        "bio": str(s.get("bio") or "")[:400],
+        "nivel": s.get("level"),
+        "positivo_pct": s.get("praise_pct"),
+        "avaliacoes": s.get("reviews"),
+        "seguidores": s.get("followers"),
+        "total_anuncios": s.get("items_total"),
+        "tags": _limpar_lista(s.get("tags"), limite=8, tam=40),
+    }
+    amostra = []
+    for it in (itens or [])[:20]:
+        if isinstance(it, dict):
+            amostra.append({
+                "titulo": " ".join(str(it.get("titulo") or "").split())[:100],
+                "preco_cny": it.get("preco_cny"),
+                "condicao": it.get("condicao"),
+            })
+    if not perfil.get("nick") and not amostra:
+        raise AIError("Dados insuficientes do vendedor.")
+    import hashlib
+
+    sig = hashlib.sha1(json.dumps([perfil, amostra], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    cache_key = f"vendedor:{load_config()['model']}:{sig}"
+    hit = _cache_get(cache_key)
+    if hit is not None:
+        return hit
+    sys_prompt = (
+        "Você analisa um vendedor do Goofish/Xianyu para um comprador brasileiro, com base SOMENTE nos dados fornecidos. "
+        "Responda SOMENTE JSON: "
+        '{"resumo": "...", "pontos_fortes": ["..."], "riscos": ["..."], "faixa_preco": "...", '
+        '"recomendacao": "confiar|atencao|evitar", "justificativa": "..."}. '
+        "Tudo em português do Brasil, curto e objetivo; não invente fatos. "
+        "Se a reputação for baixa ou houver sinais de risco, diga claramente."
+    )
+    parsed, _ms = _chat(
+        [{"role": "system", "content": sys_prompt}, {"role": "user", "content": json.dumps({"vendedor": perfil, "amostra_anuncios": amostra}, ensure_ascii=False)}],
+        max_tokens=1100,
+        timeout=30.0,
+    )
+    if not isinstance(parsed, dict):
+        parsed = {}
+    rec = str(parsed.get("recomendacao") or "atencao").lower()
+    rec = {"confiar": "confiar", "confiável": "confiar", "confiavel": "confiar", "atencao": "atencao", "atenção": "atencao", "evitar": "evitar"}.get(rec, "atencao")
+    out = {
+        "resumo": " ".join(str(parsed.get("resumo") or "").split())[:600],
+        "pontos_fortes": _limpar_lista(parsed.get("pontos_fortes"), limite=6, tam=150),
+        "riscos": _limpar_lista(parsed.get("riscos"), limite=6, tam=150),
+        "faixa_preco": " ".join(str(parsed.get("faixa_preco") or "").split())[:120],
         "recomendacao": rec,
         "justificativa": " ".join(str(parsed.get("justificativa") or "").split())[:400],
     }

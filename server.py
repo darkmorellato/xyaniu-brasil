@@ -62,6 +62,56 @@ sim.configure(lambda *a, **k: bg.buscar_pagina(*a, **k))
 
 GOOFISH_HIT_CACHE = {}
 GOOFISH_HIT_TTL = 600
+PROVIDER_HEALTH = {
+    "hubbuy": {"ok": True, "last_ok": 0, "last_fail": 0, "fails": 0, "latency_ms": None, "circuit_until": 0, "motivo": ""},
+    "catalogo": {"ok": True, "last_ok": 0, "last_fail": 0, "fails": 0, "latency_ms": None, "circuit_until": 0, "motivo": ""},
+    "everyinfra": {"ok": True, "last_ok": 0, "last_fail": 0, "fails": 0, "latency_ms": None, "circuit_until": 0, "motivo": ""},
+}
+
+PROVIDER_LOCK = threading.Lock()
+PROVIDER_CIRCUIT_SECS = 90
+
+
+def _provider_ok(nome, ms=None):
+    with PROVIDER_LOCK:
+        h = PROVIDER_HEALTH.setdefault(nome, {})
+        h.update({"ok": True, "last_ok": time.time(), "fails": 0, "circuit_until": 0, "motivo": ""})
+        if ms is not None:
+            h["latency_ms"] = int(ms)
+
+
+def _provider_fail(nome, motivo="", limite=3):
+    with PROVIDER_LOCK:
+        h = PROVIDER_HEALTH.setdefault(nome, {})
+        h["fails"] = int(h.get("fails") or 0) + 1
+        h["last_fail"] = time.time()
+        h["motivo"] = str(motivo or "")[:160]
+        h["ok"] = False
+        if h["fails"] >= limite:
+            h["circuit_until"] = time.time() + PROVIDER_CIRCUIT_SECS
+
+
+def _provider_disponivel(nome):
+    with PROVIDER_LOCK:
+        h = PROVIDER_HEALTH.get(nome) or {}
+        until = float(h.get("circuit_until") or 0)
+        if until and time.time() < until:
+            return False
+        if until and time.time() >= until:
+            h["circuit_until"] = 0
+            h["fails"] = 0
+        return True
+
+
+def _providers_status():
+    with PROVIDER_LOCK:
+        out = {}
+        for k, v in PROVIDER_HEALTH.items():
+            item = dict(v)
+            item["circuito_aberto"] = bool(float(item.get("circuit_until") or 0) > time.time())
+            item["circuito_restante_s"] = max(0, int(float(item.get("circuit_until") or 0) - time.time())) if item["circuito_aberto"] else 0
+            out[k] = item
+        return out
 
 # cache em memoria dos itens ja vistos (para /api/similar saber titulo/preco pelo id)
 ITEM_CACHE = {}
@@ -413,6 +463,7 @@ def _hubbuy_raw(termo, page=1, zero_retries=2, timeout=20):
     t0 = time.time()
     erro, respondeu = None, False
     for i in range(zero_retries + 1):
+        t_call = time.time()
         try:
             raw = bg.buscar_pagina(
                 HTTP_SESSION, termo, pagina=page, canal=7, tentativas=1, timeout=timeout, silencioso=True
@@ -421,6 +472,7 @@ def _hubbuy_raw(termo, page=1, zero_retries=2, timeout=20):
         except Exception as e:  # noqa: BLE001
             raw, erro = [], e
         if raw:
+            _provider_ok("hubbuy", (time.time() - t_call) * 1000)
             with CACHE_LOCK:
                 PAGE_CACHE[chave] = (time.time(), raw)
                 if len(PAGE_CACHE) > 200:
@@ -432,14 +484,90 @@ def _hubbuy_raw(termo, page=1, zero_retries=2, timeout=20):
             break
         time.sleep(1.0)
     if erro and not respondeu:
+        ename = type(erro).__name__
+        if ename in ("Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError", "HTTPError"):
+            _provider_fail("hubbuy", str(erro)[:120])
         raise erro
     if respondeu and not erro:
+        # vazio transitorio: depois de varios seguidos abre o circuito por um tempo
+        with PROVIDER_LOCK:
+            h = PROVIDER_HEALTH.setdefault("hubbuy", {})
+            h["fails"] = int(h.get("fails") or 0) + 1
+            h["last_fail"] = time.time()
+            h["motivo"] = "respostas vazias seguidas"
+            if h["fails"] >= 5:
+                h["ok"] = False
+                h["circuit_until"] = time.time() + PROVIDER_CIRCUIT_SECS
         # cache negativo bem curto (15s), MAS nunca apaga resultados bons ja salvos no cache
         with CACHE_LOCK:
             atual = PAGE_CACHE.get(chave)
             if not (atual and atual[1]):
                 PAGE_CACHE[chave] = (time.time() - (PAGE_TTL - 15), [])
     return []
+
+
+def _fetch_everyinfra(termo, timeout=20):
+    """Provedor extra OPCIONAL (EVERYINFRA_API_KEY): busca anônima no Xianyu via EveryInfra.
+    Sem chave configurada retorna [] e não interfere em nada."""
+    key = os.environ.get("EVERYINFRA_API_KEY", "").strip()
+    if not key:
+        return []
+    url = "https://api.everyinfra.com/api/v1/social"
+    payload = {"platform": "xianyu", "action": "search", "params": {"keyword": termo, "sort": "relevance"}}
+    t0 = time.time()
+    try:
+        r = HTTP_SESSION.post(
+            url,
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=timeout,
+        )
+        if r.status_code >= 400:
+            _provider_fail("everyinfra", f"HTTP {r.status_code}")
+            return []
+        j = r.json()
+    except Exception as e:  # noqa: BLE001
+        _provider_fail("everyinfra", str(e)[:100])
+        return []
+    lista = []
+
+    def _walk(o, prof=0):
+        if prof > 5 or lista:
+            return
+        if isinstance(o, dict):
+            for k in ("items", "results", "list", "data"):
+                v = o.get(k)
+                if isinstance(v, list) and v and isinstance(v[0], dict):
+                    lista.extend(v)
+                    return
+                if isinstance(v, dict):
+                    _walk(v, prof + 1)
+        elif isinstance(o, list) and o and isinstance(o[0], dict):
+            lista.extend(o)
+
+    _walk(j)
+    out = []
+    for it in lista:
+        if not isinstance(it, dict):
+            continue
+        oid = str(it.get("item_id") or it.get("itemId") or it.get("id") or "")
+        if not oid:
+            continue
+        vendedor = it.get("seller_name") or (it.get("shop") or {}).get("name") if isinstance(it.get("shop"), dict) else it.get("seller_name")
+        out.append(
+            {
+                "offerId": oid,
+                "title": it.get("title") or "",
+                "price": it.get("price") or 0,
+                "platform": "xianyu",
+                "image": it.get("image_url") or it.get("image") or "",
+                "storeName": vendedor or "",
+                "city": it.get("city") or "",
+            }
+        )
+    if out:
+        _provider_ok("everyinfra", (time.time() - t0) * 1000)
+    return out
 
 
 def _buscar_cache_antigo(termos, page=1):
@@ -748,6 +876,10 @@ def _buscar_hubbuy(p, consultas, extras, taxa):
         "erro": None,
     }
 
+    if not _provider_disponivel("hubbuy"):
+        r["erro"] = "Hubbuy temporariamente indisponível (circuit breaker ativo)"
+        return r
+
     if p.global_:
         raw, erros = _coletar_paralelo(
             lambda t: _fetch_hubbuy(t, p.page, 1, 14), consultas, timeout=28, workers=2
@@ -897,6 +1029,7 @@ def do_search(params):
     p = _ler_params(params)
     if not p.q:
         return {"error": "Informe o termo de busca."}, 400
+    t_inicio_busca = time.time()
 
     session = HTTP_SESSION
     info = get_rate(session)
@@ -980,6 +1113,8 @@ def do_search(params):
     itens, fonte, goofish_erro = [], "hubbuy", None
     consulta_usada, usou_variacoes, tamanho = primaria, False, 0
     consultas_buscadas = []
+    consultas_ia, ia_usada, fontes_usadas = [], False, []
+    hubbuy_erro = None
 
     # 1) Goofish oficial se ha cookie de login (`unb`) ou GOOFISH_FORCE_DIRECT=1
     if gd.available():
@@ -1002,12 +1137,68 @@ def do_search(params):
     # 2) Fallback: Hubbuy (funciona sem login a partir do Brasil)
     em_cache_antigo = False
     cache_idade_s = None
-    if fonte != "goofish":
+    if fonte == "goofish":
+        fontes_usadas = ["goofish"]
+    else:
         r = _buscar_hubbuy(p, consultas, extras, taxa)
         itens, tamanho = r["itens"], r["tamanho"]
         consulta_usada, usou_variacoes = r["consulta"], r["variacoes"]
         consultas_buscadas = r.get("consultas_buscadas") or ([consulta_usada] if consulta_usada else [])
-        # Se o Hubbuy oscilar/devolver vazio ou timeout, reaproveita resultados salvos (ate 7 dias)
+        hubbuy_erro = r.get("erro")
+        if itens:
+            fontes_usadas = ["hubbuy"]
+        # 2b) Fallback com IA: se a busca normal voltou vazia, a IA reescreve e tenta de novo
+        if (
+            not itens
+            and os.environ.get("GOOFISH_AI_AUTO_SEARCH", "1") != "0"
+            and not getattr(p, "usar_original", False)
+            and not p.global_
+            and (time.time() - t_inicio_busca) < 12
+            and _provider_disponivel("hubbuy")
+        ):
+            try:
+                if ia.public_config().get("has_key"):
+                    ia_info = ia.reescrever_busca(p.q)
+                    consultas_ia = ia_info.get("consultas") or []
+                    for termo_ia in consultas_ia[:2]:
+                        termo_ia = str(termo_ia or "").strip()
+                        if not termo_ia:
+                            continue
+                        if (time.time() - t_inicio_busca) >= 20:
+                            break
+                        try:
+                            raw_ia = _fetch_hubbuy(termo_ia, p.page, 0, 8)
+                        except Exception:  # noqa: BLE001
+                            raw_ia = []
+                        if raw_ia:
+                            itens = build_items(raw_ia, taxa, None, None)
+                            tamanho = len(raw_ia)
+                            consulta_usada = termo_ia
+                            consultas_buscadas = [termo_ia]
+                            usou_variacoes = termo_ia.lower() != p.q.lower()
+                            ia_usada = True
+                            fontes_usadas = ["hubbuy", "ia"]
+                            break
+            except Exception:  # noqa: BLE001
+                pass
+        # 2b2) Fallback: provedor extra opcional (EveryInfra), se houver chave configurada
+        if not itens and os.environ.get("EVERYINFRA_API_KEY", "").strip() and p.page == 1:
+            for termo_ev in [p.q, primaria] + list(consultas_ia[:2]):
+                termo_ev = str(termo_ev or "").strip()
+                if not termo_ev:
+                    continue
+                raw_ev = _fetch_everyinfra(termo_ev, timeout=18)
+                if raw_ev:
+                    itens = build_items(raw_ev, taxa, None, None)
+                    tamanho = len(raw_ev)
+                    consulta_usada = termo_ev
+                    consultas_buscadas = [termo_ev]
+                    usou_variacoes = termo_ev.lower() != p.q.lower()
+                    fontes_usadas = ["everyinfra"]
+                    hubbuy_erro = None
+                    em_cache_antigo = False
+                    break
+        # 2c) Fallback: resultados salvos de buscas anteriores (ate 7 dias)
         if not itens:
             termos_resgate = [primaria] + extras + ([p.q] if p.q else [])
             stale_raw, stale_termo, stale_idade = _buscar_cache_antigo(termos_resgate, page=p.page)
@@ -1018,8 +1209,32 @@ def do_search(params):
                 em_cache_antigo = True
                 cache_idade_s = stale_idade
                 consultas_buscadas = [consulta_usada]
-        if not itens and r["erro"]:
-            return {"error": f"O Hubbuy não respondeu: {r['erro']}"}, 502
+                fontes_usadas = ["cache"]
+                if stale_termo:
+                    threading.Thread(target=_refresh_page_bg, args=(stale_termo, p.page), daemon=True).start()
+        # 2d) Fallback: catalogo local de vendedores importados (funciona mesmo offline)
+        if not itens:
+            try:
+                cs_params = {"q": [p.q], "limit": [str(min(p.limit, 24))], "page": [str(p.page)]}
+                if p.pmin:
+                    cs_params["min"] = [str(p.pmin)]
+                if p.pmax:
+                    cs_params["max"] = [str(p.pmax)]
+                cs_res, cs_st = do_catalog_search(cs_params)
+                if cs_st == 200 and cs_res.get("itens"):
+                    itens = cs_res["itens"]
+                    tamanho = len(itens)
+                    fonte = "catalogo"
+                    consulta_usada = p.q
+                    consultas_buscadas = [p.q]
+                    fontes_usadas = ["catalogo"]
+                    em_cache_antigo = False
+                    hubbuy_erro = None
+                    _provider_ok("catalogo")
+            except Exception:  # noqa: BLE001
+                pass
+        if not itens and hubbuy_erro:
+            return {"error": f"O Hubbuy não respondeu: {hubbuy_erro}"}, 502
 
     direto = fonte == "goofish"
     itens, ocultados, medianas = filtrar(itens, p, direto)
@@ -1054,6 +1269,9 @@ def do_search(params):
         "total": len(itens),
         "total_bruto": total_bruto,
         "fonte": fonte,
+        "fontes_usadas": fontes_usadas,
+        "ia_usada": ia_usada,
+        "consultas_ia": consultas_ia,
         "goofish_total": total_oficial,
         "goofish_erro": goofish_erro,
         "consulta_usada": consulta_usada,
@@ -1621,6 +1839,7 @@ def _sync_seller(uid, pages=1, reset=False, group_id=None, group_name=None):
         start_page = int(state.get("next_page") or 1)
 
     added_new = 0
+    itens_novos = []
     fetched = 0
     last_error = None
     page = start_page
@@ -1663,6 +1882,15 @@ def _sync_seller(uid, pages=1, reset=False, group_id=None, group_name=None):
                 if old is None:
                     added_new += 1
                     it2["_first_seen"] = now
+                    if len(itens_novos) < 20:
+                        itens_novos.append(
+                            {
+                                "id": iid,
+                                "titulo": it2.get("titulo") or "",
+                                "preco_cny": it2.get("preco_cny"),
+                                "loja": it2.get("loja") or prof.get("nick") or "",
+                            }
+                        )
                 else:
                     it2["_first_seen"] = old.get("_first_seen") or now
                 it2["_last_seen"] = now
@@ -1710,6 +1938,7 @@ def _sync_seller(uid, pages=1, reset=False, group_id=None, group_name=None):
     return {
         "seller_id": uid,
         "adicionados": added_new,
+        "itens_novos": itens_novos,
         "baixados": fetched,
         "paginas": page - start_page,
         "proxima_pagina": page,
@@ -1996,6 +2225,148 @@ def _float_ou_none(v):
         return None
 
 
+def do_catalog_watch(payload):
+    """Liga/desliga o monitoramento de novos anúncios de um vendedor do catálogo."""
+    payload = payload if isinstance(payload, dict) else {}
+    uid = _extrair_seller_id(payload.get("id") or payload.get("seller_id") or "")
+    if not uid:
+        return {"error": "Informe o id do vendedor."}, 400
+    monitorar = bool(payload.get("monitorar"))
+    with SELLER_LOCK:
+        cat = _catalog_load()
+        s = cat["sellers"].get(uid)
+        if not s:
+            return {"error": "Vendedor não está no catálogo local. Importe-o primeiro."}, 404
+        s["monitorar"] = monitorar
+        s["monitorar_desde"] = time.time() if monitorar else 0
+        _catalog_save()
+    return {"ok": True, "seller_id": uid, "monitorar": monitorar}, 200
+
+
+def _check_seller_monitors(webhook="", limite=8):
+    """Verifica vendedores monitorados: sincroniza +1 página e alerta sobre anúncios novos."""
+    alertas_novos = []
+    with SELLER_LOCK:
+        cat = _catalog_load()
+        monitorados = [uid for uid, s in (cat.get("sellers") or {}).items() if isinstance(s, dict) and s.get("monitorar")]
+    for uid in monitorados[:limite]:
+        try:
+            res = _sync_seller(uid, pages=1, reset=False)
+        except Exception:  # noqa: BLE001
+            continue
+        novos = res.get("itens_novos") or []
+        if not novos:
+            continue
+        prof = _seller_profile(uid)
+        nick = prof.get("nick") or uid
+        for it in novos[:3]:
+            try:
+                preco = float(it.get("preco_cny") or 0)
+            except (TypeError, ValueError):
+                preco = 0.0
+            texto = (
+                f"🏪 Novo anúncio de {nick}: ¥{preco:.0f} — {(it.get('titulo') or '')[:70]} "
+                f"https://www.goofish.com/item?id={it.get('id')}"
+            )
+            alertas_novos.append(
+                {
+                    "ts": int(time.time()),
+                    "id": str(it.get("id") or ""),
+                    "titulo": it.get("titulo") or "",
+                    "tipo": "vendedor",
+                    "texto": texto,
+                }
+            )
+    if alertas_novos:
+        antigos = _alerts_load()
+        _alerts_save(alertas_novos + antigos)
+        if webhook:
+            for a in alertas_novos[:10]:
+                _enviar_webhook(webhook, a["texto"])
+    return alertas_novos
+
+
+def _gerar_digest(payload=None):
+    """Resumo dos melhores anúncios do catálogo local/watchlist; envia ao webhook se houver."""
+    payload = payload if isinstance(payload, dict) else {}
+    w = _watch_load()
+    webhook = _webhook_url_valida(payload.get("webhook")) or w.get("webhook") or os.environ.get("GOOFISH_WEBHOOK_URL") or ""
+    with SELLER_LOCK:
+        cat = _catalog_load()
+        itens = [dict(x) for x in (cat.get("items") or {}).values()]
+    if not itens:
+        itens = [dict(x) for x in (w.get("itens") or []) if isinstance(x, dict)]
+    for it in itens:
+        if not it.get("compra"):
+            try:
+                compra.enriquecer(it)
+            except Exception:  # noqa: BLE001
+                pass
+    def _score(x):
+        c = x.get("compra") if isinstance(x.get("compra"), dict) else {}
+        return float(c.get("score") or 0)
+    bons = [x for x in itens if _score(x) >= 55 and float(x.get("preco_cny") or 0) > 1]
+    bons.sort(key=lambda x: (-_score(x), float(x.get("preco_cny") or 0)))
+    top = bons[: int(payload.get("limit") or 5)]
+    linhas = [f"🔥 Resumo Goofish BR — {time.strftime('%d/%m/%Y %H:%M')}"]
+    for i, it in enumerate(top, 1):
+        c = it.get("compra") if isinstance(it.get("compra"), dict) else {}
+        linhas.append(
+            f"{i}. ¥{float(it.get('preco_cny') or 0):.0f} · nota {int(_score(it))} · {(it.get('titulo') or '')[:70]} — "
+            f"https://www.goofish.com/item?id={it.get('id')}"
+        )
+    if not top:
+        linhas.append("Nenhum anúncio com boa nota no catálogo local ainda. Importe vendedores/salve itens na lista.")
+    texto = "\n".join(linhas)
+    enviado = False
+    if webhook:
+        _enviar_webhook(webhook, texto)
+        enviado = True
+    return {"ok": True, "texto": texto, "enviado": enviado, "itens": len(top), "webhook_configurado": bool(webhook)}
+
+
+_LOGIN_PROC = None
+
+
+def do_login_status(params=None):
+    st = gd.status()
+    with PROVIDER_LOCK:
+        running = bool(_LOGIN_PROC is not None and _LOGIN_PROC.poll() is None)
+    return {
+        "logado": bool(st.get("login")),
+        "rodando": running,
+        "cookies_file_exists": bool(st.get("cookies_file_exists")),
+        "cookies_path": st.get("cookies_path"),
+        "direct_available": bool(st.get("direct_available")),
+    }, 200
+
+
+def do_login_start(payload=None):
+    global _LOGIN_PROC
+    st = gd.status()
+    if st.get("login"):
+        return {"ok": True, "ja_logado": True, "mensagem": "Você já está logado no Goofish."}, 200
+    with PROVIDER_LOCK:
+        if _LOGIN_PROC is not None and _LOGIN_PROC.poll() is None:
+            return {"ok": True, "rodando": True, "pid": _LOGIN_PROC.pid}, 200
+    node = shutil.which("node") or "node"
+    script = os.path.join(BASE, "goofish_login.js")
+    if not os.path.isfile(script):
+        return {"error": "goofish_login.js não encontrado no projeto."}, 400
+    log_path = os.path.join(os.path.dirname(SELLER_CATALOG_FILE), "login.log")
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        logf = open(log_path, "ab")
+        proc = subprocess.Popen([node, script], stdout=logf, stderr=subprocess.STDOUT, cwd=BASE, start_new_session=True)
+        with PROVIDER_LOCK:
+            _LOGIN_PROC = proc
+        return {"ok": True, "iniciado": True, "pid": proc.pid, "log": log_path}, 202
+    except FileNotFoundError:
+        return {"error": "node não encontrado para abrir o login."}, 400
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"Não foi possível abrir o login: {e}"}, 500
+
+
 # ---------------------------------------------------------------------------
 # Assistente de IA (opcional, configurado pelo ⚙ do frontend)
 # ---------------------------------------------------------------------------
@@ -2051,6 +2422,52 @@ def do_ai_analisar(payload):
         return {"error": "Chave de API não configurada. Abra ⚙ Configurações e cole sua chave do opencode-go."}, 400
     try:
         res = ia.analisar(item)
+    except ia.AIError as e:
+        return {"error": str(e)}, 502
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"Erro na IA: {e}"}, 500
+    return {"ok": True, "analise": res}, 200
+
+
+def do_ai_comparar(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    itens = payload.get("itens")
+    if not isinstance(itens, list):
+        itens = []
+    itens = [x for x in itens if isinstance(x, dict)][:4]
+    if len(itens) < 2:
+        return {"error": "Selecione ao menos 2 anúncios para comparar."}, 400
+    if not ia.load_config().get("api_key"):
+        return {"error": "Chave de API não configurada. Abra ⚙ Configurações e cole sua chave do opencode-go."}, 400
+    try:
+        res = ia.comparar(itens, str(payload.get("q") or "")[:200])
+    except ia.AIError as e:
+        return {"error": str(e)}, 502
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"Erro na IA: {e}"}, 500
+    return {"ok": True, **res}, 200
+
+
+def do_ai_vendedor(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    seller = payload.get("seller") if isinstance(payload.get("seller"), dict) else None
+    uid = _extrair_seller_id(payload.get("id") or (seller or {}).get("seller_id") or "")
+    if not seller and uid:
+        try:
+            seller = _seller_profile(uid)
+        except Exception as e:  # noqa: BLE001
+            return {"error": f"Não foi possível obter o perfil do vendedor: {e}"}, 502
+    if not seller:
+        return {"error": "Informe o vendedor (id ou objeto seller)."}, 400
+    if not ia.load_config().get("api_key"):
+        return {"error": "Chave de API não configurada. Abra ⚙ Configurações e cole sua chave do opencode-go."}, 400
+    itens = payload.get("itens") if isinstance(payload.get("itens"), list) else None
+    if itens is None and uid:
+        with SELLER_LOCK:
+            cat = _catalog_load()
+            itens = [dict(x) for x in cat.get("items", {}).values() if str(x.get("seller_id") or "") == uid][:20]
+    try:
+        res = ia.analisar_vendedor(seller, itens or [])
     except ia.AIError as e:
         return {"error": str(e)}, 502
     except Exception as e:  # noqa: BLE001
@@ -2494,7 +2911,23 @@ def do_watchlist(params=None, payload=None):
             _watch_save(atual)
             return {"ok": True, "buscas": atual["buscas"]}, 200
         if acao == "check-searches":
-            return _check_buscas_alvo(), 200
+            res = _check_buscas_alvo()
+            w = _watch_load()
+            webhook = w.get("webhook") or os.environ.get("GOOFISH_WEBHOOK_URL") or ""
+            alertas_vend = _check_seller_monitors(webhook)
+            res["alertas"] = list(res.get("alertas") or []) + list(alertas_vend or [])
+            res["alertas_vendedores"] = alertas_vend
+            return res, 200
+        if acao == "digest":
+            return _gerar_digest(payload), 200
+        if acao == "digest-cfg":
+            atual = _watch_load()
+            try:
+                atual["digest_intervalo"] = max(0, int(payload.get("digest_intervalo") or 0))
+            except (TypeError, ValueError):
+                atual["digest_intervalo"] = 0
+            _watch_save(atual)
+            return {"ok": True, "digest_intervalo": atual["digest_intervalo"]}, 200
         if acao in ("check", "verificar"):
             if isinstance(payload.get("itens"), list):
                 atual = _watch_load()
@@ -2543,6 +2976,8 @@ def do_watchlist(params=None, payload=None):
 def _watch_bg_loop():
     time.sleep(20)
     ultimo_buscas = 0.0
+    ultimo_monitores = 0.0
+    ultimo_digest = 0.0
     while True:
         try:
             w = _watch_load()
@@ -2558,6 +2993,20 @@ def _watch_bg_loop():
             if buscas and agora - ultimo_buscas >= intervalo:
                 ultimo_buscas = agora
                 _check_buscas_alvo(buscas)
+            if agora - ultimo_monitores >= intervalo:
+                ultimo_monitores = agora
+                _check_seller_monitors(w.get("webhook") or "")
+            # digest diario opcional (quando ativado em watchlist: digest_intervalo em segundos)
+            try:
+                dint = int(w.get("digest_intervalo") or 0)
+            except (TypeError, ValueError):
+                dint = 0
+            if dint and agora - max(ultimo_digest, float(w.get("ultimo_digest") or 0)) >= dint:
+                ultimo_digest = agora
+                _gerar_digest({})
+                w2 = _watch_load()
+                w2["ultimo_digest"] = int(agora)
+                _watch_save(w2)
         except Exception:  # noqa: BLE001
             pass
         time.sleep(30)
@@ -2617,6 +3066,8 @@ def do_status(params=None):
     with SELLER_LOCK:
         cat = _catalog_load()
         cat_info = {"vendedores": len(cat.get("sellers") or {}), "itens": len(cat.get("items") or {})}
+    with PROVIDER_LOCK:
+        login_rodando = bool(_LOGIN_PROC is not None and _LOGIN_PROC.poll() is None)
     return {
         "goofish": st,
         "busca": "goofish" if st.get("direct_available") else "hubbuy",
@@ -2626,6 +3077,9 @@ def do_status(params=None):
         "mensagem": "goofish_im" if st.get("direct_available") else "deep_link",
         "vendedores": "goofish_anonimo",
         "catalogo": cat_info,
+        "provedores": _providers_status(),
+        "ia": ia.public_config(),
+        "login_rodando": login_rodando,
     }, 200
 
 
@@ -2780,6 +3234,30 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001
                 obj, status = {"error": f"Erro interno: {e}"}, 500
             return self._json(obj, status)
+        if path == "/api/ai/comparar":
+            try:
+                obj, status = do_ai_comparar(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/ai/vendedor":
+            try:
+                obj, status = do_ai_vendedor(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/catalog/watch":
+            try:
+                obj, status = do_catalog_watch(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/login/start":
+            try:
+                obj, status = do_login_start(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
         if path == "/api/watchlist":
             try:
                 obj, status = do_watchlist(payload=payload)
@@ -2812,6 +3290,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/catalog/sellers": do_catalog_sellers,
             "/api/catalog/search": do_catalog_search,
             "/api/ai/config": do_ai_config_get,
+            "/api/login/status": do_login_status,
+            "/api/providers": lambda _p: ({"provedores": _providers_status()}, 200),
         }
         if path in rotas:
             try:

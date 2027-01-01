@@ -686,3 +686,20 @@ mark { background: #fff3a3; color: inherit; }
   background: #fff;
   width: 100%;
 }
+
+/* ---------- Fase 3: IA aplicada à busca, comparador, vendedores e operação ---------- */
+.ai-hidden { display: none !important; }
+.ai-deals { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ai-deals .ai-deal { background: #fff8d6; border: 1.5px solid #f0d44a; color: #5b4500; cursor: pointer; border-radius: 999px; padding: 3px 10px; font-weight: 700; }
+.ai-deals .ai-deal:hover { background: #fff0b3; }
+.ai-search-btn { margin-right: 4px; }
+.sellers-toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 10px; }
+.ai-pc-grid { display: grid; gap: 6px; }
+.ai-pc-card { background: #fff; border: 1px solid #ddd2ff; border-radius: 10px; padding: 6px 8px; }
+.ai-pc-card .ai-pro { color: #0e6b3a; font-weight: 800; }
+.ai-pc-card .ai-con { color: #a61b00; font-weight: 800; }
+.seller-compare-table th { text-align: left; font-size: 12px; color: #666; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.seller-compare-table td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: middle; font-size: 13px; }
+.compare-table.seller-compare-table { min-width: 760px; }
+#ai-main-only-label { cursor: pointer; }
+#ai-hidden-count { color: #7c5cff; font-weight: 700; }

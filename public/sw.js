@@ -1,6 +1,7 @@
 /* Goofish BR — service worker (shell offline + cache de imagens limitado) */
-const CACHE = "goofish-br-v6";
+const CACHE = "goofish-br-v7";
 const IMG_CACHE = "goofish-br-img-v1";
+const CATALOG_CACHE = "goofish-br-catalog-v1";
 const IMG_CACHE_MAX = 150;
 const SHELL = ["/", "/index.html", "/styles.css", "/app.js", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 
@@ -20,7 +21,7 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== IMG_CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== IMG_CACHE && k !== CATALOG_CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -48,6 +49,22 @@ self.addEventListener("fetch", (event) => {
             .catch(() => hit || Response.error());
         })
       )
+    );
+    return;
+  }
+
+  // Catálogo local de vendedores: rede primeiro; se offline usa a última cópia em cache (PWA offline)
+  if (url.pathname === "/api/catalog/sellers" || url.pathname === "/api/catalog/search") {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(CATALOG_CACHE).then((c) => c.put(req, copy)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() => caches.open(CATALOG_CACHE).then((c) => c.match(req)).then((hit) => hit || new Response(JSON.stringify({ error: "offline: catálogo local não está em cache ainda" }), { status: 503, headers: { "Content-Type": "application/json" } })))
     );
     return;
   }

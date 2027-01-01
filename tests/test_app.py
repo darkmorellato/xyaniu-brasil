@@ -14,6 +14,8 @@ os.environ["GOOFISH_COOKIES"] = "cna=teste"  # nunca usa cookies reais
 os.environ.setdefault("GOOFISH_SEARCH_CACHE", "/tmp/goofish_br_test_search_cache.json")
 os.environ.setdefault("GOOFISH_WATCHLIST", "/tmp/goofish_br_test_watchlist.json")
 os.environ.setdefault("GOOFISH_WATCH_ALERTS", "/tmp/goofish_br_test_watch_alerts.json")
+os.environ.setdefault("GOOFISH_SELLER_CATALOG", "/tmp/goofish_br_test_seller_catalog.json")
+os.environ["GOOFISH_AI_AUTO_SEARCH"] = "0"  # testes nunca chamam IA de verdade
 os.environ["GOOFISH_WATCH_BG"] = "0"
 os.environ.pop("GOOFISH_FORCE_DIRECT", None)
 os.environ.pop("GOOFISH_BROWSER", None)
@@ -1228,7 +1230,12 @@ class AssistenteIA(unittest.TestCase):
         if os.path.exists(self.tmp):
             os.unlink(self.tmp)
         self._old_file = ai_assist.AI_CONFIG_FILE
+        self._old_usage = ai_assist.AI_USAGE_FILE
+        self.usage_tmp = "/tmp/goofish_br_test_ai_usage.json"
+        if os.path.exists(self.usage_tmp):
+            os.unlink(self.usage_tmp)
         ai_assist.AI_CONFIG_FILE = self.tmp
+        ai_assist.AI_USAGE_FILE = __import__("pathlib").Path(self.usage_tmp)
         ai_assist._CACHE.clear()
         self._envs = {k: os.environ.get(k) for k in list(ai_assist.ENV_KEYS) + ["GOOFISH_AI_BASE_URL", "GOOFISH_AI_MODEL"]}
         for k in ai_assist.ENV_KEYS:
@@ -1236,7 +1243,11 @@ class AssistenteIA(unittest.TestCase):
 
     def tearDown(self):
         self.ia.AI_CONFIG_FILE = self._old_file
+        self.ia.AI_USAGE_FILE = self._old_usage
         self.ia._CACHE.clear()
+        for f in (self.usage_tmp,):
+            if os.path.exists(f):
+                os.unlink(f)
         for k, v in self._envs.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -1379,6 +1390,179 @@ class AssistenteIA(unittest.TestCase):
         self.assertEqual((st, obj["analise"]["resumo"]), (200, "ok"))
         obj, st = server.do_ai_melhorar({"q": "", "itens": []})
         self.assertEqual(st, 400)
+
+
+class Fase3Melhorias(unittest.TestCase):
+    def setUp(self):
+        import ai_assist
+
+        self.ia = ai_assist
+        self.cat_tmp = "/tmp/goofish_br_test_fase3_catalog.json"
+        if os.path.exists(self.cat_tmp):
+            os.unlink(self.cat_tmp)
+        self._old_cat = server.SELLER_CATALOG_FILE
+        server.SELLER_CATALOG_FILE = self.cat_tmp
+        server._catalog_reset_cache()
+        server._SELLER_PROFILE_CACHE.clear()
+        server._SELLER_GROUPS.clear()
+        for h in server.PROVIDER_HEALTH.values():
+            h.update({"ok": True, "fails": 0, "circuit_until": 0, "motivo": ""})
+        self._old_cache = ai_assist.AI_CONFIG_FILE
+        self._old_usage = ai_assist.AI_USAGE_FILE
+        self.ai_tmp = "/tmp/goofish_br_test_fase3_ai.json"
+        self.usage_tmp2 = "/tmp/goofish_br_test_fase3_usage.json"
+        for f in (self.ai_tmp, self.usage_tmp2):
+            if os.path.exists(f):
+                os.unlink(f)
+        ai_assist.AI_CONFIG_FILE = __import__("pathlib").Path(self.ai_tmp)
+        ai_assist.AI_USAGE_FILE = __import__("pathlib").Path(self.usage_tmp2)
+        ai_assist._CACHE.clear()
+
+    def tearDown(self):
+        server.SELLER_CATALOG_FILE = self._old_cat
+        server._catalog_reset_cache()
+        server._SELLER_PROFILE_CACHE.clear()
+        server._SELLER_GROUPS.clear()
+        self.ia.AI_CONFIG_FILE = self._old_cache
+        self.ia.AI_USAGE_FILE = self._old_usage
+        self.ia._CACHE.clear()
+        for f in (self.cat_tmp, self.ai_tmp, self.usage_tmp2):
+            if os.path.exists(f):
+                os.unlink(f)
+        for h in server.PROVIDER_HEALTH.values():
+            h.update({"ok": True, "fails": 0, "circuit_until": 0, "motivo": ""})
+
+    def test_comparar_e_vendedor_ia(self):
+        self.ia.save_config({"api_key": "sk-x"})
+        fake_cmp = {
+            "melhor_id": "1",
+            "resumo": "O 1 é melhor",
+            "ranking": [{"id": "2", "posicao": 2, "motivo": "caro"}, {"id": "1", "posicao": 1, "motivo": "bom"}],
+            "pros_contras": [{"id": "1", "pros": ["barato"], "contras": []}, {"id": "999", "pros": ["x"]}],
+            "alerta": "",
+        }
+        itens = [{"id": "1", "titulo": "Llano V12", "preco_cny": 168}, {"id": "2", "titulo": "Llano V12 novo", "preco_cny": 250}]
+        with mock.patch.object(self.ia, "_chat", return_value=(fake_cmp, 0.1)):
+            r = self.ia.comparar(itens, "llano v12")
+        self.assertEqual(r["melhor_id"], "1")
+        self.assertEqual([x["id"] for x in r["ranking"]], ["1", "2"])
+        self.assertEqual(len(r["pros_contras"]), 1)
+        fake_v = {
+            "resumo": "Loja ok", "pontos_fortes": ["muitas vendas"], "riscos": [],
+            "faixa_preco": "¥150-260", "recomendacao": "confiar", "justificativa": "boa reputação",
+        }
+        with mock.patch.object(self.ia, "_chat", return_value=(fake_v, 0.1)):
+            v = self.ia.analisar_vendedor({"seller_id": "1", "nick": "Loja", "praise_pct": 99}, [{"titulo": "x", "preco_cny": 100}])
+        self.assertEqual(v["recomendacao"], "confiar")
+        with self.assertRaises(self.ia.AIError):
+            self.ia.comparar(itens[:1])
+
+    def test_limite_diario_uso(self):
+        self.ia.save_config({"api_key": "sk-x"})
+        old_limit = self.ia.DAILY_LIMIT
+        self.ia.DAILY_LIMIT = 2
+        resp = mock.Mock()
+        resp.status_code = 200
+        resp.json.return_value = {"choices": [{"message": {"content": '{"ok": true}'}}]}
+        try:
+            with mock.patch.object(self.ia.requests, "post", return_value=resp):
+                self.ia._chat([{"role": "user", "content": "a"}])
+                self.ia._chat([{"role": "user", "content": "b"}])
+                with self.assertRaises(self.ia.AIError) as ctx:
+                    self.ia._chat([{"role": "user", "content": "c"}])
+            self.assertIn("Limite diário", str(ctx.exception))
+            self.assertEqual(self.ia._uso_hoje(), 2)
+        finally:
+            self.ia.DAILY_LIMIT = old_limit
+
+    def test_do_search_auto_ia_fallback(self):
+        self.ia.save_config({"api_key": "sk-x", "base_url": "https://api.exemplo.ai/v1", "model": "m"})
+        item = gd._base_item("1110000000099", "绿巨能llano V12 散热器", 168, "", "Loja", "SP", None)
+        with mock.patch.dict(os.environ, {"GOOFISH_AI_AUTO_SEARCH": "1"}), mock.patch.object(
+            server.compra, "cotacao", return_value=COTACAO
+        ), mock.patch.object(server.gd, "suggest", return_value=[]), mock.patch.object(server.bg, "buscar_pagina", return_value=[]), mock.patch.object(
+            server, "_fetch_hubbuy", side_effect=lambda termo, *a, **k: [{"offerId": "1110000000099", "title": "绿巨能llano V12 散热器", "price": "168", "platform": "xianyu"}] if termo == "llano散热器v12" else []
+        ), mock.patch.object(server.ia, "reescrever_busca", return_value={"consultas": ["llano散热器v12"], "excluir": ["配件"]}), mock.patch.object(
+            server, "do_catalog_search", return_value=({"itens": []}, 200)
+        ), mock.patch.object(server.gd, "hitnum", return_value=10):
+            server.PAGE_CACHE.clear()
+            obj, st = server.do_search({"q": ["llano v12"], "ocultar_iscas": ["0"]})
+        self.assertEqual(st, 200, obj)
+        self.assertTrue(obj["ia_usada"])
+        self.assertEqual(obj["consulta_usada"], "llano散热器v12")
+        self.assertEqual(obj["itens"][0]["id"], "1110000000099")
+        self.assertIn("ia", obj["fontes_usadas"])
+        self.assertIn("llano散热器v12", obj["consultas_ia"])
+
+    def test_do_search_catalogo_local_fallback(self):
+        item = {"id": "555", "titulo": "Llano V12 散热器", "preco_cny": 160.0, "loja": "Loja", "alertas": [], "tags": []}
+        with mock.patch.object(server.compra, "cotacao", return_value=COTACAO), mock.patch.object(
+            server.gd, "suggest", return_value=[]
+        ), mock.patch.object(
+            server.bg, "buscar_pagina", return_value=[]
+        ), mock.patch.object(server, "_fetch_hubbuy", return_value=[]), mock.patch.object(
+            server, "do_catalog_search", return_value=({"itens": [dict(item)]}, 200)
+        ), mock.patch.object(server.gd, "hitnum", return_value=1):
+            server.PAGE_CACHE.clear()
+            obj, st = server.do_search({"q": ["llano v12"], "ocultar_iscas": ["0"]})
+        self.assertEqual(st, 200, obj)
+        self.assertEqual(obj["fonte"], "catalogo")
+        self.assertEqual(obj["itens"][0]["id"], "555")
+        self.assertEqual(obj["fontes_usadas"], ["catalogo"])
+
+    def test_provider_circuit_breaker(self):
+        for i in range(3):
+            server._provider_fail("hubbuy", "timeout")
+        self.assertFalse(server._provider_disponivel("hubbuy"))
+        server._provider_ok("hubbuy")
+        self.assertTrue(server._provider_disponivel("hubbuy"))
+
+    def test_monitor_vendedor_digest_e_watch(self):
+        # cria vendedor no catálogo local
+        with server.SELLER_LOCK:
+            cat = server._catalog_load()
+            cat["sellers"]["900001"] = {"seller_id": "900001", "nick": "Loja Teste", "added_at": 1.0, "profile_at": 1.0, "monitorar": True}
+            cat["items"]["700"] = {
+                "id": "700", "titulo": "绿巨能 llano V12 散热器", "preco_cny": 150.0, "loja": "Loja Teste",
+                "seller_id": "900001", "alertas": [], "tags": [], "fonte": "goofish", "_first_seen": 1.0,
+                "compra": {"score": 88, "nivel": "otima", "rotulo": "Ótima compra", "motivos": []},
+            }
+            server._catalog_save()
+        # watch toggle
+        obj, st = server.do_catalog_watch({"id": "900001", "monitorar": False})
+        self.assertEqual((st, obj["monitorar"]), (200, False))
+        with server.SELLER_LOCK:
+            self.assertFalse(server._catalog_load()["sellers"]["900001"]["monitorar"])
+            server._catalog_load()["sellers"]["900001"]["monitorar"] = True
+            server._catalog_save()
+        fake_new = {"adicionados": 1, "itens_novos": [{"id": "701", "titulo": "Cooler novo", "preco_cny": 99.0, "loja": "Loja Teste"}], "erro": None}
+        with mock.patch.object(server, "_sync_seller", return_value=fake_new), mock.patch.object(
+            server, "_seller_profile", return_value={"seller_id": "900001", "nick": "Loja Teste"}
+        ), mock.patch.object(server, "_alerts_load", return_value=[]), mock.patch.object(server, "_alerts_save") as sal:
+            alertas = server._check_seller_monitors()
+        self.assertEqual(len(alertas), 1)
+        self.assertEqual(alertas[0]["tipo"], "vendedor")
+        self.assertIn("701", alertas[0]["texto"])
+        self.assertTrue(sal.called)
+        # digest usa itens do catálogo local
+        res = server._gerar_digest({})
+        self.assertTrue(res["ok"])
+        self.assertIn("Resumo Goofish BR", res["texto"])
+        self.assertIn("700", res["texto"])
+        self.assertFalse(res["enviado"])
+
+    def test_endpoints_ia_comparar_e_vendedor(self):
+        self.ia.save_config({"api_key": "sk-servidor-1"})
+        with mock.patch.object(server.ia, "comparar", return_value={"melhor_id": "1", "resumo": "ok", "ranking": [], "pros_contras": [], "alerta": ""}):
+            obj, st = server.do_ai_comparar({"q": "x", "itens": [{"id": "1"}, {"id": "2"}]})
+        self.assertEqual((st, obj["ok"]), (200, True))
+        obj, st = server.do_ai_comparar({"q": "x", "itens": [{"id": "1"}]})
+        self.assertEqual(st, 400)
+        with mock.patch.object(server, "_seller_profile", return_value={"seller_id": "900001", "nick": "Loja Teste"}), mock.patch.object(
+            server.ia, "analisar_vendedor", return_value={"resumo": "ok", "recomendacao": "confiar"}
+        ):
+            obj, st = server.do_ai_vendedor({"id": "900001"})
+        self.assertEqual((st, obj["analise"]["recomendacao"]), (200, "confiar"))
 
 
 if __name__ == "__main__":

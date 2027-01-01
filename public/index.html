@@ -183,6 +183,8 @@
           <label title="Busca ao mesmo tempo em chinês, inglês e variações do modelo"><input type="checkbox" data-flag="similares" />Ampliar busca (PT/EN/中文)</label>
           <label title="Após checar os vendedores, destaca/filtra apenas quem tem nota de confiabilidade 60+"><input type="checkbox" id="trusted-only" />🛡 Só vendedores confiáveis (60+)</label>
           <button type="button" class="link-btn" id="save-search-alert-btn" title="Salva esta busca na Minha lista com teto de preço e aviso via webhook opcional">🔔 Alerta desta busca</button>
+          <button type="button" class="link-btn" id="import-search-sellers-btn" title="Pega os vendedores dos anúncios desta página e importa para o catálogo local">🏪 Importar vendedores desta busca</button>
+          <label id="ai-main-only-label" hidden title="Mostra só anúncios que a IA marcou como o produto principal e aplica os termos de exclusão sugeridos pela IA"><input type="checkbox" id="ai-main-only" checked />✨ Só produto principal (IA) <span id="ai-hidden-count"></span></label>
           <label title="Mostra apenas anúncios de daigou (代购): compra por encomenda, frete do exterior, duty-free"><input type="checkbox" data-flag="so_daigou" />🛍 Só daigou 代购</label>
           <label class="tr-toggle" title="Traduz os títulos dos anúncios do chinês para o português"><input type="checkbox" id="auto-translate" checked />Traduzir anúncios (PT)</label>
         </div>
@@ -233,6 +235,11 @@
         </form>
         <div id="catalog-status" class="hint"></div>
       </div>
+      <div class="sellers-toolbar">
+        <button type="button" id="compare-sellers-btn" class="btn btn-soft btn-sm" title="Compara reputação, seguidores, avaliações e catálogo dos vendedores importados">⚖ Comparar vendedores</button>
+        <button type="button" id="sync-all-sellers-btn" class="btn btn-soft btn-sm" title="Sincroniza +100 anúncios de cada vendedor importado">↻ Sincronizar todos (+100)</button>
+        <button type="button" id="migrate-groups-btn" class="btn btn-soft btn-sm" title="Sincroniza o próximo grupo de cada vendedor para passar do limite de 1.000 anúncios por grupo">🗂 Sincronizar por grupos</button>
+      </div>
       <div id="sellers-list" class="sellers-list"></div>
       <div id="catalog-results" hidden>
         <h3 class="seller-section-title">Anúncios no catálogo local</h3>
@@ -242,6 +249,7 @@
       <div id="seller-detail" hidden>
         <div id="seller-detail-head"></div>
         <div id="seller-groups" class="chip-group seller-groups"></div>
+        <div id="seller-ai-box" class="ai-box" hidden></div>
         <div id="seller-detail-status" class="status" hidden></div>
         <div id="seller-grid" class="grid"></div>
         <div class="more"><button type="button" id="seller-load-more" class="btn btn-line" hidden>Carregar mais anúncios do vendedor</button></div>

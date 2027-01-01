@@ -1,0 +1,16 @@
+[Unit]
+Description=Goofish BR (Xianyu BR) servidor local
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/goofish-br
+ExecStart=/usr/bin/env python3 %h/Projects/goofish-br/server.py --host 127.0.0.1 --port 8787
+Restart=on-failure
+RestartSec=3
+# Opcional: coloque variáveis (GOOFISH_AI_API_KEY, GOOFISH_WEBHOOK_URL...) em ~/.config/goofish-br/env
+EnvironmentFile=-%h/.config/goofish-br/env
+
+[Install]
+WantedBy=default.target

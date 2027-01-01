@@ -620,11 +620,11 @@
     const motivos = [];
     let delta = null;
     const medRef = useMedian
-      ? ((sub === "lacrado" || sub === "novo" || (nota != null && nota >= 100))
+      ? (it._medianaLocal || ((sub === "lacrado" || sub === "novo" || (nota != null && nota >= 100))
         ? (medianas.novos || medianas.geral)
         : (sub === "usado" || (nota != null && nota < 100))
           ? (medianas.usados || medianas.geral)
-          : medianas.geral)
+          : medianas.geral))
       : 0;
     if (medRef > 0 && preco > 1) {
       const ratio = preco / medRef;
@@ -659,9 +659,61 @@
     if (ids.has("mostruario")) { score -= 16; motivos.push("⚠ Mostruário"); }
     if (ids.has("barato") && (delta == null || delta > -50)) { score -= 20; motivos.push("⚠ Muito abaixo da média"); }
     if (ids.has("reparo") || ids.has("tela") || ids.has("expandido")) score -= 12;
+    if (it._flood) { score -= 10; motivos.push("⚠ Vendedor com muitos anúncios parecidos nesta busca"); }
     score = Math.max(0, Math.min(100, Math.round(score)));
     const [nivel, rotulo] = score >= 80 ? ["otima", "Ótima compra"] : score >= 65 ? ["boa", "Boa opção"] : score >= 45 ? ["avaliar", "Avaliar"] : ["cuidado", "Cuidado"];
     return { score, nivel, rotulo, delta_pct: delta, motivos: motivos.slice(0, 6) };
+  }
+
+  function finalScore(it) {
+    const c = it.compra || scoreCompra(it);
+    const base = c.score ?? 0;
+    if (!it.ia) return Math.round(base);
+    let s = base * 0.6 + Number(it.ia.relevancia || 0) * 0.4;
+    if (it.ia.produto_principal === false) s -= 35;
+    if (it.ia.risco === "alto") s -= 15;
+    else if (it.ia.risco === "medio") s -= 5;
+    return Math.max(0, Math.min(100, Math.round(s)));
+  }
+
+  function capKeyOf(it) {
+    const m = String(it.titulo || "").match(/(?:^|[^\d])(\d{2,4})\s*(tb|gb)\b/i);
+    return m ? normCap(m[1] + m[2]) : "";
+  }
+
+  function prepareItemsForRanking(items) {
+    const seen = new Set();
+    const out = [];
+    let duplicados = 0;
+    const lojaCount = {};
+    for (const it of items) {
+      const key = String(it.titulo || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim() + "|" + Math.round(Number(it.preco_cny || 0) * 100);
+      if (seen.has(key)) {
+        duplicados++;
+        continue;
+      }
+      seen.add(key);
+      out.push(it);
+      const loja = String(it.loja || "").trim().toLowerCase();
+      if (loja) lojaCount[loja] = (lojaCount[loja] || 0) + 1;
+    }
+    const total = out.length || 1;
+    const capGroups = {};
+    for (const it of out) {
+      const loja = String(it.loja || "").trim().toLowerCase();
+      it._flood = !!loja && lojaCount[loja] >= 5 && lojaCount[loja] / total > 0.4;
+      const ck = capKeyOf(it);
+      const p = Number(it.preco_cny || 0);
+      if (ck && p > 1) (capGroups[ck] = capGroups[ck] || []).push(p);
+    }
+    for (const it of out) {
+      const arr = capGroups[capKeyOf(it)];
+      if (arr && arr.length >= 3) {
+        const s = [...arr].sort((a, b) => a - b);
+        it._medianaLocal = s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
+      } else it._medianaLocal = 0;
+    }
+    return { items: out, duplicados };
   }
 
   function buyScorePillHtml(it) {
@@ -708,7 +760,7 @@
     medianas = calcMedianas(state.items);
     for (const it of state.items) it.compra = scoreCompra(it);
     if (state.filters.sort === "best" && state.view === "search" && state.items.length) {
-      state.items.sort((a, b) => (b.compra.score - a.compra.score) || (precoExibicao(a) - precoExibicao(b)));
+      state.items.sort((a, b) => (finalScore(b) - finalScore(a)) || (precoExibicao(a) - precoExibicao(b)));
       els.grid.innerHTML = state.items.map(cardHtml).join("");
       syncCompareButtons();
       translateCards();
@@ -733,7 +785,7 @@
     const saved = inList(it.id);
     const cmp = compareIds.includes(String(it.id));
     const ia = it.ia && typeof it.ia === "object" ? it.ia : null;
-    const iaTip = ia ? [ia.motivo, ...(ia.riscos || [])].filter(Boolean).join(" · ") : "";
+    const iaTip = ia ? [`Melhor compra: ${finalScore(it)}/100`, ia.motivo, ...(ia.riscos || [])].filter(Boolean).join(" · ") : "";
     const iaBadge = ia
       ? `<span class="ia-pill${ia.produto_principal === false ? " ia-warn" : ""}${ia.risco === "alto" ? " ia-risk" : ""}" title="${esc(iaTip)}">✨ IA ${esc(String(ia.relevancia ?? "?"))}${ia.produto_principal === false ? " · não é o principal" : ""}</span>`
       : "";
@@ -943,6 +995,7 @@
               <div class="seller-card-actions">
                 <button type="button" class="btn btn-yellow btn-sm" data-seller-view="${esc(s.seller_id)}">Ver anúncios</button>
                 <button type="button" class="btn btn-soft btn-sm" data-seller-sync="${esc(s.seller_id)}" data-pages="5">＋ Sincronizar 100</button>
+                <button type="button" class="btn btn-soft btn-sm${s.monitorar ? " btn-ai" : ""}" data-seller-watch="${esc(s.seller_id)}" data-monitorar="${s.monitorar ? "0" : "1"}" title="Avisar quando este vendedor publicar anúncio novo">${s.monitorar ? "🔕 Parar monitor" : "🔔 Monitorar"}</button>
                 <a class="btn btn-soft btn-sm" href="${esc(s.url_goofish || "https://www.goofish.com/personal?userId=" + encodeURIComponent(s.seller_id))}" target="_blank" rel="noopener">Goofish ↗</a>
                 <button type="button" class="btn btn-soft btn-sm danger" data-seller-remove="${esc(s.seller_id)}" title="Remover do catálogo local">Remover</button>
               </div>
@@ -1037,6 +1090,10 @@
     }
     const s = cur.seller || {};
     const cat = cur.catalogo || {};
+    const salvo = (sellerState.sellers || []).find((x) => String(x.seller_id) === String(s.seller_id)) || {};
+    const monitorando = !!salvo.monitorar;
+    const grpAttrs = cur.grupo ? ` data-grupo="${esc(cur.grupo)}" data-grupo-nome="${esc(cur.grupo_nome || "")}"` : "";
+    const sufixoGrupo = cur.grupo ? " deste grupo" : "";
     if (head) {
       head.innerHTML = `<div class="seller-detail-card">
         <div class="seller-card-avatar">${
@@ -1052,8 +1109,10 @@
               : "Ainda não importado para o catálogo local (a lista ao vivo funciona sem importar)."
           }</div>
           <div class="row seller-detail-actions">
-            <button type="button" class="btn btn-yellow btn-sm" data-seller-sync="${esc(s.seller_id)}" data-pages="5">＋ Sincronizar 100 anúncios p/ catálogo</button>
-            <button type="button" class="btn btn-soft btn-sm" data-seller-sync="${esc(s.seller_id)}" data-pages="10" data-reset="1">↻ Sincronizar 200 (recomeçar)</button>
+            <button type="button" class="btn btn-yellow btn-sm" data-seller-sync="${esc(s.seller_id)}" data-pages="5"${grpAttrs}>＋ Sincronizar 100${sufixoGrupo} p/ catálogo</button>
+            <button type="button" class="btn btn-soft btn-sm" data-seller-sync="${esc(s.seller_id)}" data-pages="10" data-reset="1"${grpAttrs}>↻ Sincronizar 200${sufixoGrupo} (recomeçar)</button>
+            <button type="button" class="btn btn-soft btn-sm" data-seller-ai="${esc(s.seller_id)}">✨ Resumo do vendedor com IA</button>
+            <button type="button" class="btn btn-soft btn-sm${monitorando ? " btn-ai" : ""}" data-seller-watch="${esc(s.seller_id)}" data-monitorar="${monitorando ? "0" : "1"}">${monitorando ? "🔕 Parar monitoramento" : "🔔 Monitorar novos anúncios"}</button>
             ${s.url_goofish ? `<a class="btn btn-soft btn-sm" href="${esc(s.url_goofish)}" target="_blank" rel="noopener">Abrir no Goofish ↗</a>` : ""}
             <button type="button" class="btn btn-soft btn-sm" data-seller-close>Fechar vendedor</button>
           </div>
@@ -1128,6 +1187,11 @@
     sellerState.loadingSeller = true;
     if (page === 1) {
       sellerState.current = null;
+      const aiBox = $("#seller-ai-box");
+      if (aiBox) {
+        aiBox.hidden = true;
+        aiBox.innerHTML = "";
+      }
     } else if (sellerState.current) {
       sellerState.current.loadingMore = true;
     }
@@ -1269,24 +1333,29 @@
     }
   }
 
-  async function syncSeller(id, pages = 5, reset = false) {
+  async function syncSeller(id, pages = 5, reset = false, grupo = "", grupoNome = "") {
     if (!id) return;
-    toast(`Sincronizando ${pages * 20} anúncios do vendedor…`);
+    toast(`Sincronizando ${pages * 20} anúncios${grupo ? " do grupo" : ""} do vendedor…`);
     $$(`[data-seller-sync="${CSS.escape(String(id))}"]`).forEach((b) => {
       b.disabled = true;
     });
     try {
+      const payload = { id: String(id), pages, reset: !!reset };
+      if (grupo) {
+        payload.grupo = grupo;
+        payload.grupo_nome = grupoNome || "";
+      }
       const res = await fetch("/api/seller/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: String(id), pages, reset: !!reset }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
       const r = data.resultado || {};
       if (r.erro) toast(`Sincronizado ${r.adicionados || 0} novo(s), mas o Goofish respondeu: ${String(r.erro).slice(0, 80)}`);
       else toast(`Catálogo atualizado: +${r.adicionados || 0} novo(s) · ${data.catalogo?.itens_no_catalogo ?? "?"} no total`);
-      if (sellerState.currentId === String(id)) loadSeller(id, 1);
+      if (sellerState.currentId === String(id)) loadSeller(id, 1, grupo ? { grupo, grupoNome: grupoNome || "" } : {});
       await loadCatalogSellers();
       if (sellerState.catalog.shown) searchCatalog(1, true);
     } catch (e) {
@@ -1341,7 +1410,7 @@
     }
   }
 
-  function goSearch(q, patch) {
+  function goSearch(q, patch, opts = {}) {
     q = String(q || "").trim();
     if (!q) return;
     if (looksLikeLink(q)) return convert(q);
@@ -1350,6 +1419,11 @@
     state.query = q;
     state.page = 1;
     state.filters.usar_original = false;
+    if (!opts.keepAiExclude) {
+      state.aiExcluir = [];
+      const lbl = $("#ai-main-only-label");
+      if (lbl) lbl.hidden = true;
+    }
     if (patch) Object.assign(state.filters, patch);
     history.pushState(null, "", urlFor());
     closeModal();
@@ -1521,8 +1595,9 @@
 
   function searchParams() {
     const f = state.filters;
+    const sortApi = f.sort === "best_ai" ? "relevance" : f.sort;
     return {
-      q: state.query, page: state.page, limit: state.pageSize, sort: f.sort, condicao: f.cond,
+      q: state.query, page: state.page, limit: state.pageSize, sort: sortApi, condicao: f.cond,
       publicado: f.published, quick: f.quick.join(","), min: f.min, max: f.max,
       global: f.global ? "1" : "0", ocultar_iscas: f.ocultar_iscas ? "1" : "0",
       sem_alertas: f.sem_alertas ? "1" : "0", similares: f.similares ? "1" : "0",
@@ -1535,7 +1610,9 @@
   function renderSearchData(data, reset, my) {
     if (data.cny_brl) state.cnyBrl = data.cny_brl;
     state.terms = data.termos || [];
-    state.items = remember((data.itens || []).slice());
+    const prep = prepareItemsForRanking((data.itens || []).slice());
+    state.duplicados = prep.duplicados;
+    state.items = remember(prep.items);
     state.hasMore = !!data.has_more;
     const f = state.filters;
     medianas = calcMedianas(state.items);
@@ -1549,7 +1626,9 @@
       const dir = f.sort === "price" ? 1 : -1;
       state.items.sort((a, b) => dir * (precoExibicao(a) - precoExibicao(b)));
     } else if (f.sort === "best") {
-      state.items.sort((a, b) => ((b.compra || {}).score || 0) - ((a.compra || {}).score || 0) || precoExibicao(a) - precoExibicao(b));
+      state.items.sort((a, b) => finalScore(b) - finalScore(a) || precoExibicao(a) - precoExibicao(b));
+    } else if (f.sort === "best_ai") {
+      state.items.sort((a, b) => finalScore(b) - finalScore(a) || precoExibicao(a) - precoExibicao(b));
     } else if (f.sort === "deal" && medianPrice) {
       state.items.sort((a, b) => {
         const pa = precoExibicao(a) || 9e9;
@@ -1563,6 +1642,11 @@
     renderPagination();
     translateCards();
     applyTrustedFilter();
+    applyAiFilters();
+    if ((state.aiExcluir || []).length) {
+      const lbl = $("#ai-main-only-label");
+      if (lbl) lbl.hidden = false;
+    }
     const mySellerSeq = ++sellerCheckSeq;
     const topIds = state.items.slice(0, 8).map((x) => x.id);
     setTimeout(() => {
@@ -1649,7 +1733,10 @@
     const meta = [`${state.items.length} exibido(s) · página ${state.page}`];
     const total = Number(data.goofish_total || 0); // o site para de contar em 800 mil
     if (total) meta.push(`${total.toLocaleString("pt-BR")}${total >= 800000 ? "+" : ""} no Xianyu`);
-    meta.push(data.fonte === "goofish" ? "fonte: Goofish direto" : "fonte: Hubbuy");
+    const fonteNome = data.fonte === "goofish" ? "Goofish direto" : data.fonte === "catalogo" ? "catálogo local" : "Hubbuy";
+    meta.push(`fonte: ${fonteNome}`);
+    if (state.duplicados) meta.push(`${state.duplicados} duplicado(s) oculto(s)`);
+    if (data.usou_ia || data.ia_usada || data.fonte === "ia") meta.push("consulta reescrita pela IA ✨");
     if (data.consulta_traduzida) {
       const modo = data.traducao_remota ? "traduzido" : "em chinês";
       meta.push(`${modo}: ${data.consulta_traduzida}`);
@@ -2646,8 +2733,10 @@ ${url}`, "Link do anúncio copiado!");
        <div class="compare-wrap"><table class="compare-table"><tbody>
          <tr>${items.map(cell).join("")}</tr>
        </tbody></table></div>
+       <div id="ai-compare-box" class="ai-box" hidden></div>
        <div class="row">
          <button type="button" class="btn btn-yellow" data-export-compare>Baixar comparação (CSV)</button>
+         <button type="button" class="btn btn-ai" data-ai-compare>✨ Comparar com IA</button>
          <button type="button" class="btn btn-soft" data-clear-compare>Limpar comparador</button>
        </div>
        <p class="hint">Dica: escolha a versão no anúncio (ex.: 1TB) antes de comparar — o preço da versão aparece nos selos.</p>`,
@@ -3020,13 +3109,15 @@ ${url}`, "Link do anúncio copiado!");
          </div>
          <div class="watch-cfg">
            <label class="check-row-item"><input type="checkbox" id="watch-auto"${cfg.auto ? " checked" : ""} /> Monitorar preços e alertas de busca automaticamente no servidor</label>
+           <label class="check-row-item"><input type="checkbox" id="watch-digest" /> Digest diário automático dos melhores anúncios (webhook — 24h)</label>
            <input type="text" id="watch-webhook" value="${esc(cfg.webhook)}" placeholder="Webhook opcional p/ alertas: ntfy, Discord ou Telegram (https://...)" />
          </div>
          <div class="row">
+           <button type="button" class="btn btn-yellow btn-sm" data-send-digest title="Envia (ou copia) os 5 melhores anúncios do catálogo local/watchlist">📤 Enviar resumo agora</button>
            <button type="button" class="btn btn-soft btn-sm" data-export-backup>Exportar backup (JSON)</button>
            <button type="button" class="btn btn-soft btn-sm" data-import-backup>Importar backup</button>
            <input type="file" id="import-backup" accept=".json,application/json" hidden />
-         </div>` : `<div class="row"><button type="button" class="btn btn-soft btn-sm" data-export-backup>Exportar backup (JSON)</button><button type="button" class="btn btn-soft btn-sm" data-import-backup>Importar backup</button><input type="file" id="import-backup" accept=".json,application/json" hidden /></div>`}
+         </div>` : `<div class="row"><button type="button" class="btn btn-yellow btn-sm" data-send-digest title="Envia (ou copia) os 5 melhores anúncios do catálogo local/watchlist">📤 Enviar resumo agora</button><button type="button" class="btn btn-soft btn-sm" data-export-backup>Exportar backup (JSON)</button><button type="button" class="btn btn-soft btn-sm" data-import-backup>Importar backup</button><input type="file" id="import-backup" accept=".json,application/json" hidden /></div>`}
        <div id="saved-searches-box" class="saved-searches"></div>
        <p class="hint row">O botão “Copiar” copia:
          <select data-format-pref aria-label="Formato ao copiar">
@@ -3096,6 +3187,8 @@ ${url}`, "Link do anúncio copiado!");
     if (!box) return;
     try {
       const data = await api("/api/watchlist");
+      const dg = $("#watch-digest");
+      if (dg) dg.checked = Number(data.digest_intervalo || 0) > 0;
       const buscas = Array.isArray(data.buscas) ? data.buscas : [];
       if (!buscas.length) {
         box.innerHTML = `<h3>Alertas de busca</h3><p class="hint">Nenhum alerta salvo. Na tela de busca, clique em <b>🔔 Alerta desta busca</b> para monitorar novos anúncios dentro do seu teto.</p>`;
@@ -3178,15 +3271,20 @@ ${url}`, "Link do anúncio copiado!");
          <li>O agente do CSSBuy fala com o vendedor em chinês, confirma estoque, versão (ex.: 1TB), preço e diferença, e responde para você antes de comprar.</li>
          <li>Depois de confirmar, pague o pedido/diferença; o CSSBuy compra, recebe no armazém e envia para o Brasil.</li>
        </ol>
-       <h3 id="guide-login">Ativar a busca oficial do Goofish</h3>
-       <p>Precisa de uma conta Xianyu/Taobao (o cadastro pode pedir SMS, que nem sempre chega a número brasileiro). No terminal:</p>
-       <p><code>cd ~/Projects/goofish-br &amp;&amp; node goofish_login.js</code></p>
-       <p class="hint">Entre na conta na janela que abrir e depois recarregue esta página. Os cookies ficam só no seu computador.</p>
+       <h3 id="guide-login">Ativar a busca oficial do Goofish (opcional)</h3>
+       <p>Precisa de uma conta Xianyu/Taobao (o cadastro pode pedir SMS, que nem sempre chega a número brasileiro). Se você já tem conta, pode abrir a janela de login daqui mesmo:</p>
+       <div class="row">
+         <button type="button" class="btn btn-yellow btn-sm" data-login-start>🖥 Abrir login no Chromium (QR Code)</button>
+         <button type="button" class="btn btn-soft btn-sm" data-login-status>Atualizar status</button>
+       </div>
+       <p id="login-status-line" class="hint">Verificando status de login…</p>
+       <p class="hint">Alternativa pelo terminal: <code>cd ~/Projects/goofish-br &amp;&amp; node goofish_login.js</code>. Entre na conta na janela que abrir (QR Code do app Xianyu) e depois recarregue esta página. Os cookies ficam só no seu computador.</p>
        <h3>Palavras que valem dinheiro</h3>
        <table class="terms">${terms.map(([a, b]) => `<tr><td>${a}</td><td>${b}</td></tr>`).join("")}</table>`,
       true
     );
     if (section === "login") $("#guide-login").scrollIntoView();
+    refreshLoginStatus();
   }
 
   /* ---------- IA (opcional, chave configurada no ⚙) ---------- */
@@ -3221,6 +3319,7 @@ ${url}`, "Link do anúncio copiado!");
 
   const AI_PRESETS = {
     "opencode-go": { base_url: "https://opencode.ai/inference/go/openai/v1", model: "deepseek-v4.1-flash" },
+    "opencode-go-fast": { base_url: "https://opencode.ai/inference/go/openai/v1", model: "deepseek-v4.1-flash-fast" },
     "opencode-console": { base_url: "https://opencode.ai/inference/openai/v1", model: "deepseek-v4.1-flash" },
     experientiallabs: { base_url: "https://api.experientiallabs.ai/v1", model: "deepseek-v4.1-flash-1214" },
     custom: null,
@@ -3228,7 +3327,7 @@ ${url}`, "Link do anúncio copiado!");
 
   function aiPresetOf(cfg) {
     const u = String((cfg && cfg.base_url) || "");
-    if (u.includes("opencode.ai/inference/go") || u.includes("opencode.ai/zen/go")) return "opencode-go";
+    if (u.includes("opencode.ai/inference/go") || u.includes("opencode.ai/zen/go")) return /fast/i.test(String((cfg && cfg.model) || "")) ? "opencode-go-fast" : "opencode-go";
     if (u.includes("opencode.ai/inference/openai") || u.includes("opencode.ai/zen")) return "opencode-console";
     if (u.includes("experientiallabs.ai")) return "experientiallabs";
     return "custom";
@@ -3246,6 +3345,7 @@ ${url}`, "Link do anúncio copiado!");
           <label class="ai-field">Provedor
             <select id="ai-provider-preset">
               <option value="opencode-go"${preset === "opencode-go" ? " selected" : ""}>OpenCode Go (assinatura Go · deepseek-v4.1-flash)</option>
+              <option value="opencode-go-fast"${preset === "opencode-go-fast" ? " selected" : ""}>OpenCode Go · rápido (deepseek-v4.1-flash-fast)</option>
               <option value="opencode-console"${preset === "opencode-console" ? " selected" : ""}>OpenCode Console (pay-as-you-go · deepseek-v4.1-flash)</option>
               <option value="experientiallabs"${preset === "experientiallabs" ? " selected" : ""}>Experiential Labs (deepseek-v4.1-flash-1214)</option>
               <option value="custom"${preset === "custom" ? " selected" : ""}>Personalizado (URL base + modelo manuais)</option>
@@ -3269,7 +3369,7 @@ ${url}`, "Link do anúncio copiado!");
             <button type="button" class="btn btn-soft btn-sm" data-close>Fechar</button>
           </div>
           <div id="ai-config-status" class="ai-status ${esc(statusCls)}">${esc(
-            statusMsg || (ok ? `Chave configurada: ${cfg.key_hint || "••••"} · Modelo: ${cfg.model || ""}` : "Nenhuma chave configurada ainda.")
+            statusMsg || (ok ? `Chave configurada: ${cfg.key_hint || "••••"} · Modelo: ${cfg.model || ""} · Uso hoje: ${cfg.uso_hoje ?? 0}/${cfg.limite_diario ?? "∞"}` : "Nenhuma chave configurada ainda.")
           )}</div>
         </form>
         <p class="hint">A IA só interpreta a busca, reordena os anúncios reais e analisa o anúncio — ids, preços e links continuam vindo do Goofish/Hubbuy. Sem chave, o resto do app funciona igual.</p>
@@ -3376,16 +3476,47 @@ ${url}`, "Link do anúncio copiado!");
     };
   }
 
-  function renderAiBox(data) {
+  function applyAiFilters() {
+    const cb = $("#ai-main-only");
+    const active = !!(cb && cb.checked);
+    const excl = (state.aiExcluir || []).map((x) => String(x || "").toLowerCase()).filter(Boolean);
+    let hidden = 0;
+    $$("#grid .card").forEach((card) => {
+      const it = pool.get(String(card.dataset.id));
+      let hide = false;
+      if (active && it) {
+        if (it.ia && it.ia.produto_principal === false) hide = true;
+        if (!hide && excl.length) {
+          const titulo = String(it.titulo || "").toLowerCase();
+          if (excl.some((t) => titulo.includes(t))) hide = true;
+        }
+      }
+      card.classList.toggle("ai-hidden", hide);
+      if (hide) hidden++;
+    });
+    const count = $("#ai-hidden-count");
+    if (count) count.textContent = hidden ? `(${hidden} oculto${hidden > 1 ? "s" : ""})` : "";
+  }
+
+  function renderAiBox(data, deals = []) {
     const box = els.aiBox;
     if (!box) return;
     const parts = [];
     if (data.resumo) parts.push(`<div class="ai-summary"><b>✨ IA:</b> ${esc(data.resumo)}</div>`);
     if (data.explicacao) parts.push(`<div class="hint">${esc(data.explicacao)}</div>`);
-    if ((data.consultas || []).length) {
+    const consultas = data.consultas || [];
+    if (consultas.length) {
       parts.push(
-        `<div class="ai-suggestions"><span>Buscas sugeridas pela IA:</span> ${data.consultas
-          .map((c) => `<button type="button" class="tag ai-query" data-search="${esc(c)}">${esc(c)}</button>`)
+        `<div class="ai-suggestions"><button type="button" class="btn btn-yellow btn-sm ai-search-btn" data-ai-query="${esc(consultas[0])}">🔎 Buscar com a consulta da IA: ${esc(consultas[0])}</button>${consultas
+          .slice(1)
+          .map((c) => `<button type="button" class="tag ai-query" data-ai-query="${esc(c)}">${esc(c)}</button>`)
+          .join("")}</div>`
+      );
+    }
+    if (deals.length) {
+      parts.push(
+        `<div class="ai-deals"><b>💎 Oportunidades IA:</b> ${deals
+          .map((it) => `<button type="button" class="tag ai-deal" data-ai-open="${esc(it.id)}">¥${cny(it.preco_cny)} · ${esc(cleanTitle(it.titulo).slice(0, 46))} · ★${finalScore(it)}</button>`)
           .join("")}</div>`
       );
     }
@@ -3434,15 +3565,25 @@ ${url}`, "Link do anúncio copiado!");
           marked++;
         }
       }
+      state.aiExcluir = data.excluir || [];
+      state.aiMainOnly = true;
+      const cb = $("#ai-main-only");
+      if (cb) cb.checked = true;
+      const lbl = $("#ai-main-only-label");
+      if (lbl) lbl.hidden = false;
       if (marked) {
-        state.items.sort((a, b) => (b.ia?.relevancia ?? -1) - (a.ia?.relevancia ?? -1));
+        state.items.sort((a, b) => finalScore(b) - finalScore(a) || (b.ia?.relevancia ?? -1) - (a.ia?.relevancia ?? -1));
         els.grid.innerHTML = state.items.map(cardHtml).join("");
         syncCompareButtons();
         translateCards();
         applyTrustedFilter();
+        applyAiFilters();
       }
-      renderAiBox(data);
-      toast(marked ? `IA: ${marked} anúncio(s) avaliado(s) e reordenado(s)` : "IA respondeu, mas sem avaliações dos anúncios");
+      const deals = state.items
+        .filter((it) => it.ia && it.ia.relevancia >= 80 && it.ia.produto_principal !== false)
+        .slice(0, 3);
+      renderAiBox(data, deals);
+      toast(marked ? `IA: ${marked} anúncio(s) avaliado(s) · ordenados por melhor compra (IA + custo + vendedor)` : "IA respondeu, mas sem avaliações dos anúncios");
     } catch (e) {
       toast(`IA: ${e.message}`);
     } finally {
@@ -3502,6 +3643,314 @@ ${url}`, "Link do anúncio copiado!");
     }
   }
 
+  async function importSearchSellers() {
+    if (state.view !== "search" || !state.items.length) return toast("Faça uma busca primeiro");
+    const btn = $("#import-search-sellers-btn");
+    const old = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "🏪 Obtendo vendedores…";
+    }
+    try {
+      const ids = state.items.slice(0, 24).map((x) => String(x.id));
+      const resp = await fetch("/api/sellers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      const sids = [...new Set(Object.values(data.vendedores || {}).map((v) => String(v.seller_id || "").trim()).filter(Boolean))].slice(0, 20);
+      if (!sids.length) throw new Error("Não encontrei vendedores com seller_id agora (o Goofish pode ter limitado).");
+      if (btn) btn.textContent = `🏪 Importando ${sids.length} vendedor(es)…`;
+      const r2 = await fetch("/api/catalog/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: sids, pages: 1 }),
+      });
+      const d2 = await r2.json().catch(() => ({}));
+      if (!r2.ok || d2.error) throw new Error(d2.error || `HTTP ${r2.status}`);
+      const add = (d2.adicionados || []).length;
+      toast(`${add} vendedor(es) importado(s) para o catálogo local${(d2.erros || []).length ? ` · ${d2.erros.length} erro(s)` : ""}`);
+      loadCatalogSellers();
+    } catch (e) {
+      toast(`Importar vendedores: ${e.message}`);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = old;
+      }
+    }
+  }
+
+  async function syncAllSellers() {
+    if (!sellerState.sellers.length) return toast("Importe vendedores primeiro");
+    const btn = $("#sync-all-sellers-btn");
+    if (btn) btn.disabled = true;
+    let totalAdd = 0, erros = 0;
+    for (const s of sellerState.sellers) {
+      try {
+        const res = await fetch("/api/seller/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: String(s.seller_id), pages: 5 }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.error) erros++;
+        else totalAdd += Number(data.resultado?.adicionados || 0);
+      } catch {
+        erros++;
+      }
+    }
+    if (btn) btn.disabled = false;
+    toast(`Sincronização geral: +${totalAdd} novo(s)${erros ? ` · ${erros} erro(s)` : ""}`);
+    await loadCatalogSellers();
+    if (sellerState.currentId) loadSeller(sellerState.currentId, 1);
+    if (sellerState.catalog.shown) searchCatalog(1, true);
+  }
+
+  async function syncSellerGroups() {
+    if (!sellerState.sellers.length) return toast("Importe vendedores primeiro");
+    const btn = $("#migrate-groups-btn");
+    if (btn) btn.disabled = true;
+    let ok = 0, totalAdd = 0, erros = 0;
+    for (const s of sellerState.sellers.slice(0, 8)) {
+      try {
+        const id = String(s.seller_id);
+        const info = await api("/api/seller", { id, page: "1" });
+        const grupos = (info.groups || []).filter((g) => g.group_name && !["全部", "在售", "已售出"].includes(g.group_name));
+        const feitos = Object.keys((s.sync_grupos || {})).map(String);
+        const alvo = grupos.find((g) => !feitos.includes(String(g.group_id))) || grupos[0];
+        if (!alvo) continue;
+        const res = await fetch("/api/seller/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, pages: 5, grupo: alvo.group_id, grupo_nome: alvo.group_name }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.error) erros++;
+        else {
+          ok++;
+          totalAdd += Number(data.resultado?.adicionados || 0);
+        }
+      } catch {
+        erros++;
+      }
+    }
+    if (btn) btn.disabled = false;
+    toast(`Grupos: ${ok} grupo(s) sincronizado(s), +${totalAdd} novo(s)${erros ? ` · ${erros} erro(s)` : ""}`);
+    await loadCatalogSellers();
+    if (sellerState.currentId) loadSeller(sellerState.currentId, 1);
+    if (sellerState.catalog.shown) searchCatalog(1, true);
+  }
+
+  function compareSellers() {
+    const list = [...(sellerState.sellers || [])];
+    if (list.length < 2) return toast("Importe ao menos 2 vendedores para comparar");
+    const sc = (s) => (s.vendedor_info && s.vendedor_info.confiabilidade && s.vendedor_info.confiabilidade.score != null ? s.vendedor_info.confiabilidade.score : -1);
+    list.sort((a, b) => sc(b) - sc(a));
+    const rows = list
+      .map((s) => `<tr>
+        <td><b>${esc(s.nick || s.seller_id)}</b> ${sellerTrustScoreHtml(s)}</td>
+        <td>${s.items_total != null ? esc(s.items_total) : "—"}</td>
+        <td>${s.followers != null ? esc(s.followers) : "—"}</td>
+        <td>${s.praise_pct != null ? esc(s.praise_pct) + "%" : "—"}</td>
+        <td>${s.reviews != null ? esc(s.reviews) : "—"}</td>
+        <td>${esc(s.level || "—")}</td>
+        <td>${s.cached_items != null ? esc(s.cached_items) : esc(s.sync?.items_cached || 0)}</td>
+        <td>${s.monitorar ? "🔔" : "—"}</td>
+      </tr>`)
+      .join("");
+    openModal(
+      `<h2>⚖ Comparar vendedores</h2>
+       <div class="compare-wrap"><table class="compare-table seller-compare-table">
+         <thead><tr><th>Vendedor</th><th>Anúncios</th><th>Seguidores</th><th>Positivo</th><th>Avaliações</th><th>Nível</th><th>No catálogo</th><th>Monitor</th></tr></thead>
+         <tbody>${rows}</tbody>
+       </table></div>
+       <p class="hint">Ordenado pela nota de confiabilidade (perfil + avaliações + verificação). Clique em “Ver anúncios” na lista de vendedores para abrir o catálogo de cada um.</p>`,
+      false
+    );
+  }
+
+  async function toggleSellerWatch(id, monitorar) {
+    try {
+      const res = await fetch("/api/catalog/watch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: String(id), monitorar: !!monitorar }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      toast(monitorar ? "Monitorando novos anúncios deste vendedor 🔔" : "Monitoramento desativado");
+      await loadCatalogSellers();
+      renderSellerDetail();
+    } catch (e) {
+      toast(`Monitorar vendedor: ${e.message}`);
+    }
+  }
+
+  async function aiSellerSummary(id) {
+    if (!state.ai || !state.ai.has_key) {
+      toast("Configure sua chave de API no ⚙ para usar a IA");
+      openAiSettings();
+      return;
+    }
+    const box = $("#seller-ai-box");
+    if (box) {
+      box.hidden = false;
+      box.innerHTML = `<div class="hint">✨ Analisando vendedor com IA…</div>`;
+    }
+    const cur = sellerState.current || {};
+    const btn = $(`[data-seller-ai="${CSS.escape(String(id))}"]`);
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch("/api/ai/vendedor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: String(id), seller: cur.seller || undefined, itens: (cur.itens || []).slice(0, 20).map((it) => compactItemForAi(it, false)) }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      const a = data.analise || {};
+      const recCls = a.recomendacao === "confiar" ? "otima" : a.recomendacao === "evitar" ? "cuidado" : "avaliar";
+      const boxNow = $("#seller-ai-box");
+      if (!boxNow) return;
+      boxNow.hidden = false;
+      boxNow.innerHTML = `<div class="ai-analysis">
+        <div class="seller-trust-head"><b>✨ Resumo do vendedor pela IA</b><span class="buy-score-pill buy-${esc(recCls)}">${esc(a.recomendacao || "atencao")}</span></div>
+        ${a.resumo ? `<p>${esc(a.resumo)}</p>` : ""}
+        ${a.faixa_preco ? `<p class="hint">Faixa de preço: ${esc(a.faixa_preco)}</p>` : ""}
+        ${(a.pontos_fortes || []).length ? `<div><b>Pontos fortes</b><ul>${a.pontos_fortes.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+        ${(a.riscos || []).length ? `<div><b>Riscos / atenção</b><ul>${a.riscos.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+        ${a.justificativa ? `<p class="hint">${esc(a.justificativa)}</p>` : ""}
+      </div>`;
+    } catch (e) {
+      const boxNow = $("#seller-ai-box");
+      if (boxNow) {
+        boxNow.hidden = false;
+        boxNow.innerHTML = `<div class="hint ai-warn">Erro na IA: ${esc(e.message)}</div>`;
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function aiCompare() {
+    if (!state.ai || !state.ai.has_key) {
+      toast("Configure sua chave de API no ⚙ para usar a IA");
+      openAiSettings();
+      return;
+    }
+    if (compareCurrent.length < 2) return toast("Selecione ao menos 2 anúncios");
+    const box = $("#ai-compare-box");
+    if (box) {
+      box.hidden = false;
+      box.innerHTML = `<div class="hint">✨ Comparando com IA…</div>`;
+    }
+    const btn = $("[data-ai-compare]");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch("/api/ai/comparar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ q: state.query || "", itens: compareCurrent.map((it) => compactItemForAi(it, true)) }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      const boxNow = $("#ai-compare-box");
+      if (!boxNow) return;
+      const titulo = (id) => {
+        const it = compareCurrent.find((x) => String(x.id) === String(id));
+        return it ? cleanTitle(it.titulo || "").slice(0, 70) : id;
+      };
+      boxNow.hidden = false;
+      boxNow.innerHTML = `<div class="ai-analysis">
+        <div class="seller-trust-head"><b>✨ Comparação pela IA</b>${data.melhor_id ? `<span class="buy-score-pill buy-otima">Melhor: ${esc(titulo(data.melhor_id))}</span>` : ""}</div>
+        ${data.resumo ? `<p>${esc(data.resumo)}</p>` : ""}
+        ${data.alerta ? `<div class="alert-box"><b>⚠ Atenção:</b> ${esc(data.alerta)}</div>` : ""}
+        ${(data.ranking || []).length ? `<div><b>Ranking</b><ol>${data.ranking.map((r) => `<li><b>${esc(titulo(r.id))}</b> — ${esc(r.motivo || "")}</li>`).join("")}</ol></div>` : ""}
+        ${(data.pros_contras || []).length ? `<div class="ai-pc-grid">${data.pros_contras.map((p) => `<div class="ai-pc-card"><b>${esc(titulo(p.id))}</b>
+          ${(p.pros || []).length ? `<div><span class="ai-pro">✔</span> ${p.pros.map(esc).join(" · ")}</div>` : ""}
+          ${(p.contras || []).length ? `<div><span class="ai-con">✘</span> ${p.contras.map(esc).join(" · ")}</div>` : ""}
+        </div>`).join("")}</div>` : ""}
+      </div>`;
+    } catch (e) {
+      const boxNow = $("#ai-compare-box");
+      if (boxNow) {
+        boxNow.hidden = false;
+        boxNow.innerHTML = `<div class="hint ai-warn">Erro na IA: ${esc(e.message)}</div>`;
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function sendDigestNow() {
+    const btn = $("[data-send-digest]");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch("/api/watchlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ acao: "digest", limit: 5 }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.enviado) toast("Resumo enviado ao webhook!");
+      else copyText(data.texto || "", "Sem webhook — resumo copiado para a área de transferência!");
+    } catch (e) {
+      toast(`Resumo: ${e.message}`);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function toggleDigestDaily(checked) {
+    try {
+      await fetch("/api/watchlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ acao: "digest-cfg", digest_intervalo: checked ? 86400 : 0 }),
+      });
+      toast(checked ? "Digest diário automático ativado (24h)" : "Digest diário desativado");
+    } catch {
+      toast("Não foi possível salvar o digest");
+    }
+  }
+
+  async function refreshLoginStatus() {
+    const line = $("#login-status-line");
+    if (!line) return;
+    try {
+      const st = await api("/api/login/status");
+      const extra = st.logado ? "✅ Logado no Goofish — busca oficial direta ativa." : st.rodando ? "⏳ Janela de login aberta. Escaneie o QR Code no app Xianyu e aguarde o cookie `unb`." : "Nenhum login ativo. Você pode usar o app sem conta ou abrir a janela de login.";
+      line.innerHTML = extra;
+    } catch {
+      line.textContent = "Não foi possível consultar o status de login.";
+    }
+  }
+
+  async function startGoofishLogin() {
+    const line = $("#login-status-line");
+    try {
+      const res = await fetch("/api/login/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.ja_logado) toast("Você já está logado no Goofish!");
+      else {
+        toast("Janela de login aberta no Chromium — escaneie o QR Code");
+        if (line) line.textContent = "⏳ Janela de login aberta. Escaneie o QR Code no app Xianyu e aguarde; depois clique em Atualizar status (e recarregue a página).";
+      }
+      setTimeout(refreshLoginStatus, 2000);
+    } catch (e) {
+      toast(`Login: ${e.message}`);
+    }
+  }
+
   function openPanel(name) {
     if (name === "list") openList();
     else if (name === "calc") openCalc();
@@ -3542,6 +3991,15 @@ ${url}`, "Link do anúncio copiado!");
   });
 
   document.addEventListener("change", (e) => {
+    if (e.target.id === "ai-main-only") {
+      state.aiMainOnly = !!e.target.checked;
+      applyAiFilters();
+      return;
+    }
+    if (e.target.id === "watch-digest") {
+      toggleDigestDaily(!!e.target.checked);
+      return;
+    }
     if (e.target.id !== "ai-provider-preset") return;
     const preset = AI_PRESETS[e.target.value];
     if (!preset) return;
@@ -3620,6 +4078,10 @@ ${url}`, "Link do anúncio copiado!");
 
     // IA
     if (t.closest("#ai-enhance-btn")) return aiEnhanceSearch();
+    const aiQueryBtn = t.closest("[data-ai-query]");
+    if (aiQueryBtn) return goSearch(aiQueryBtn.dataset.aiQuery, null, { keepAiExclude: true });
+    const aiOpenBtn = t.closest("[data-ai-open]");
+    if (aiOpenBtn) return openItem(findItem(aiOpenBtn.dataset.aiOpen));
     if (t.closest("[data-ai-test]")) return aiTestClick();
     if (t.closest("[data-ai-clear]")) return aiClearKey();
     const aiAnalyze = t.closest("[data-ai-analyze]");
@@ -3713,8 +4175,26 @@ ${url}`, "Link do anúncio copiado!");
     }
     const sellerSync = t.closest("[data-seller-sync]");
     if (sellerSync) {
-      return syncSeller(sellerSync.dataset.sellerSync, Number(sellerSync.dataset.pages) || 5, sellerSync.dataset.reset === "1");
+      return syncSeller(
+        sellerSync.dataset.sellerSync,
+        Number(sellerSync.dataset.pages) || 5,
+        sellerSync.dataset.reset === "1",
+        sellerSync.dataset.grupo || "",
+        sellerSync.dataset.grupoNome || ""
+      );
     }
+    const sellerWatch = t.closest("[data-seller-watch]");
+    if (sellerWatch) return toggleSellerWatch(sellerWatch.dataset.sellerWatch, sellerWatch.dataset.monitorar === "1");
+    const sellerAi = t.closest("[data-seller-ai]");
+    if (sellerAi) return aiSellerSummary(sellerAi.dataset.sellerAi);
+    if (t.closest("#compare-sellers-btn")) return compareSellers();
+    if (t.closest("#sync-all-sellers-btn")) return syncAllSellers();
+    if (t.closest("#migrate-groups-btn")) return syncSellerGroups();
+    if (t.closest("#import-search-sellers-btn")) return importSearchSellers();
+    if (t.closest("[data-ai-compare]")) return aiCompare();
+    if (t.closest("[data-send-digest]")) return sendDigestNow();
+    if (t.closest("[data-login-start]")) return startGoofishLogin();
+    if (t.closest("[data-login-status]")) return refreshLoginStatus();
     const sellerRemove = t.closest("[data-seller-remove]");
     if (sellerRemove) return removeSeller(sellerRemove.dataset.sellerRemove);
     const sellerGroup = t.closest("[data-seller-group]");

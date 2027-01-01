@@ -124,6 +124,36 @@ continuam vindo do Goofish/Hubbuy.
 - **Privacidade/custos:** só título/preço/condição/vendedor/alertas dos anúncios avaliados vão
   para a API de IA; respostas ficam em cache por 30 min no servidor; há timeout e fallback sem IA.
 
+## Fase 3 — busca aplicada, ranking, alertas e operação
+
+- **IA agindo na busca:** botão **🔎 Buscar com a consulta da IA** (usa a melhor sugestão e mantém as
+  exclusões sugeridas), checkbox **✨ Só produto principal (IA)** (oculta acessórios/peças e termos
+  como `支架`, `配件`, `定金`), **💎 Oportunidades IA** e ordenação combinada **Melhor compra**
+  (score de compra + relevância/risco da IA). Se a busca normal voltar vazia e houver IA configurada,
+  o servidor reescreve a consulta e tenta de novo automaticamente (`GOOFISH_AI_AUTO_SEARCH=0` desliga).
+- **Ranking v2:** mediana por capacidade (ex.: 1TB), penalidade para vendedor que inunda a busca,
+  remoção de anúncios duplicados (mesmo título + preço) e score final explicável.
+- **Cobertura e resiliência:** Hubbuy com **circuit breaker** e saúde por provedor (`GET /api/providers`),
+  fallback automático para **catálogo local** (funciona offline) e provedor extra opcional
+  **EveryInfra** (`EVERYINFRA_API_KEY`, busca anônima via API paga). Cache antigo (7 dias) continua
+  como resgate e é atualizado em segundo plano.
+- **Vendedores:** **🏪 Importar vendedores desta busca**, **⚖ Comparar vendedores**,
+  **↻ Sincronizar todos (+100)**, **🗂 Sincronizar por grupos** (ultrapassa 1.000 itens/grupo),
+  **🔔 Monitorar** vendedor (alerta + webhook quando publicar anúncio novo) e **✨ Resumo do vendedor com IA**.
+- **Alertas e digest:** **📤 Enviar resumo agora** (5 melhores anúncios do catálogo/watchlist por
+  webhook ou copiado) e **digest diário automático** (24h) nas configurações da Minha lista.
+- **Comparador com IA:** botão **✨ Comparar com IA** no comparador (melhor anúncio, ranking,
+  prós/contras e alerta).
+- **IA com controle de custo:** limite diário de chamadas (`GOOFISH_AI_DAILY_LIMIT`, padrão 300),
+  contador exibido no ⚙, cache de 30 min, presets OpenCode Go / Go rápido (`deepseek-v4.1-flash-fast`) /
+  Console / Experiential Labs.
+- **Login Goofish pela interface:** em *Como comprar* → **Abrir login no Chromium (QR Code)** e
+  **Atualizar status** (`GET /api/login/status`, `POST /api/login/start`).
+- **PWA offline:** service worker guarda as últimas respostas de `/api/catalog/sellers` e
+  `/api/catalog/search` para consultar o catálogo local sem internet.
+- **Operação:** `scripts/instalar-servico.sh` instala como serviço systemd de usuário
+  (`scripts/goofish-br.service`) e `scripts/backup.sh` gera backup dos dados/configurações.
+
 ## Recursos avancados (novos)
 
 - **Filtro por capacidade** (256GB / 512GB / 1TB / 2TB) e ordenacao **Oportunidades** (preco vs mediana, com selo “▼ X%”). Quando o filtro de capacidade esta ativo, os cards mostram o **preco daquela versao**.
