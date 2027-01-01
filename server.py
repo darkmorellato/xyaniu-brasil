@@ -57,6 +57,7 @@ import translate as tr  # noqa: E402
 import compra  # noqa: E402
 import auto_tradutor as autotr  # noqa: E402
 import ai_assist as ia  # noqa: E402
+import cssbuy_provider as cbp  # noqa: E402
 
 sim.configure(lambda *a, **k: bg.buscar_pagina(*a, **k))
 
@@ -66,6 +67,7 @@ PROVIDER_HEALTH = {
     "hubbuy": {"ok": True, "last_ok": 0, "last_fail": 0, "fails": 0, "latency_ms": None, "circuit_until": 0, "motivo": ""},
     "catalogo": {"ok": True, "last_ok": 0, "last_fail": 0, "fails": 0, "latency_ms": None, "circuit_until": 0, "motivo": ""},
     "everyinfra": {"ok": True, "last_ok": 0, "last_fail": 0, "fails": 0, "latency_ms": None, "circuit_until": 0, "motivo": ""},
+    "cssbuy": {"ok": True, "last_ok": 0, "last_fail": 0, "fails": 0, "latency_ms": None, "circuit_until": 0, "motivo": ""},
 }
 
 PROVIDER_LOCK = threading.Lock()
@@ -568,6 +570,25 @@ def _fetch_everyinfra(termo, timeout=20):
     if out:
         _provider_ok("everyinfra", (time.time() - t0) * 1000)
     return out
+
+
+def _fetch_cssbuy(termo, page=1, timeout=35):
+    """Busca no Xianyu usando a conta CSSBuy (se houver sessão salva)."""
+    if not cbp.has_session() or not _provider_disponivel("cssbuy"):
+        return []
+    t0 = time.time()
+    try:
+        raw = cbp.search(termo, page=page, timeout=timeout)
+    except cbp.CSSBuyLoginRequired as e:
+        # sessão expirada: não abre circuit breaker (o usuário precisa relogar e voltar a funcionar)
+        _provider_fail("cssbuy", str(e)[:120], limite=9999)
+        return []
+    except Exception as e:  # noqa: BLE001
+        _provider_fail("cssbuy", str(e)[:120], limite=5)
+        return []
+    if raw:
+        _provider_ok("cssbuy", (time.time() - t0) * 1000)
+    return raw
 
 
 def _buscar_cache_antigo(termos, page=1):
@@ -1147,6 +1168,17 @@ def do_search(params):
         hubbuy_erro = r.get("erro")
         if itens:
             fontes_usadas = ["hubbuy"]
+            # 2a) "Ampliar busca" com sessão CSSBuy: soma anúncios do CSSBuy aos do Hubbuy
+            if p.similares and not p.global_ and cbp.has_session() and _provider_disponivel("cssbuy"):
+                raw_cb = _fetch_cssbuy(consulta_usada or primaria, p.page, timeout=32)
+                if raw_cb:
+                    extras_cb = build_items(raw_cb, taxa, None, None)
+                    vistos_cb = {str(x.get("id") or "") for x in itens}
+                    novos_cb = [x for x in extras_cb if str(x.get("id") or "") not in vistos_cb]
+                    if novos_cb:
+                        itens = itens + novos_cb
+                        tamanho = max(tamanho, len(raw_cb))
+                        fontes_usadas.append("cssbuy")
         # 2b) Fallback com IA: se a busca normal voltou vazia, a IA reescreve e tenta de novo
         if (
             not itens
@@ -1181,6 +1213,26 @@ def do_search(params):
                             break
             except Exception:  # noqa: BLE001
                 pass
+        # 2b1) Fallback: conta CSSBuy (se conectada) como provedor extra do Xianyu
+        if not itens and cbp.has_session() and _provider_disponivel("cssbuy"):
+            cands_cb = []
+            for t_cb in [primaria, p.q] + list(consultas_ia[:2]) + list(extras[:2]):
+                t_cb = str(t_cb or "").strip()
+                if t_cb and t_cb not in cands_cb:
+                    cands_cb.append(t_cb)
+            for t_cb in cands_cb[:4]:
+                raw_cb = _fetch_cssbuy(t_cb, p.page, timeout=34)
+                if raw_cb:
+                    itens = build_items(raw_cb, taxa, None, None)
+                    tamanho = len(raw_cb)
+                    fonte = "cssbuy"
+                    consulta_usada = t_cb
+                    consultas_buscadas = [t_cb]
+                    usou_variacoes = t_cb.lower() != p.q.lower()
+                    fontes_usadas = ["cssbuy"]
+                    hubbuy_erro = None
+                    em_cache_antigo = False
+                    break
         # 2b2) Fallback: provedor extra opcional (EveryInfra), se houver chave configurada
         if not itens and os.environ.get("EVERYINFRA_API_KEY", "").strip() and p.page == 1:
             for termo_ev in [p.q, primaria] + list(consultas_ia[:2]):
@@ -2367,6 +2419,52 @@ def do_login_start(payload=None):
         return {"error": f"Não foi possível abrir o login: {e}"}, 500
 
 
+_CSSBUY_LOGIN_PROC = None
+
+
+def do_cssbuy_status(params=None):
+    st = cbp.public_status()
+    with PROVIDER_LOCK:
+        running = bool(_CSSBUY_LOGIN_PROC is not None and _CSSBUY_LOGIN_PROC.poll() is None)
+    ok = None
+    with PROVIDER_LOCK:
+        h = PROVIDER_HEALTH.get("cssbuy") or {}
+        if h:
+            ok = bool(h.get("ok", True))
+    return {**st, "login_rodando": running, "saude": ok}, 200
+
+
+def do_cssbuy_login_start(payload=None):
+    global _CSSBUY_LOGIN_PROC
+    if cbp.has_session():
+        return {"ok": True, "ja_conectado": True, "mensagem": "Sessão CSSBuy já salva."}, 200
+    with PROVIDER_LOCK:
+        if _CSSBUY_LOGIN_PROC is not None and _CSSBUY_LOGIN_PROC.poll() is None:
+            return {"ok": True, "rodando": True, "pid": _CSSBUY_LOGIN_PROC.pid}, 200
+    node = shutil.which("node") or "node"
+    script = os.path.join(BASE, "cssbuy_login.js")
+    if not os.path.isfile(script):
+        return {"error": "cssbuy_login.js não encontrado no projeto."}, 400
+    log_path = os.path.join(os.path.dirname(SELLER_CATALOG_FILE), "cssbuy_login.log")
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        logf = open(log_path, "ab")
+        proc = subprocess.Popen([node, script], stdout=logf, stderr=subprocess.STDOUT, cwd=BASE, start_new_session=True)
+        with PROVIDER_LOCK:
+            _CSSBUY_LOGIN_PROC = proc
+        return {"ok": True, "iniciado": True, "pid": proc.pid, "log": log_path}, 202
+    except FileNotFoundError:
+        return {"error": "node não encontrado para abrir o login do CSSBuy."}, 400
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"Não foi possível abrir o login do CSSBuy: {e}"}, 500
+
+
+def do_cssbuy_logout(payload=None):
+    cbp.logout()
+    _provider_ok("cssbuy")
+    return {"ok": True, "status": cbp.public_status()}, 200
+
+
 # ---------------------------------------------------------------------------
 # Assistente de IA (opcional, configurado pelo ⚙ do frontend)
 # ---------------------------------------------------------------------------
@@ -3080,6 +3178,7 @@ def do_status(params=None):
         "provedores": _providers_status(),
         "ia": ia.public_config(),
         "login_rodando": login_rodando,
+        "cssbuy": {**cbp.public_status(), "login_rodando": bool(_CSSBUY_LOGIN_PROC is not None and _CSSBUY_LOGIN_PROC.poll() is None)},
     }, 200
 
 
@@ -3258,6 +3357,18 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001
                 obj, status = {"error": f"Erro interno: {e}"}, 500
             return self._json(obj, status)
+        if path == "/api/cssbuy/login/start":
+            try:
+                obj, status = do_cssbuy_login_start(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/cssbuy/logout":
+            try:
+                obj, status = do_cssbuy_logout(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
         if path == "/api/watchlist":
             try:
                 obj, status = do_watchlist(payload=payload)
@@ -3291,6 +3402,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/catalog/search": do_catalog_search,
             "/api/ai/config": do_ai_config_get,
             "/api/login/status": do_login_status,
+            "/api/cssbuy/status": do_cssbuy_status,
             "/api/providers": lambda _p: ({"provedores": _providers_status()}, 200),
         }
         if path in rotas:

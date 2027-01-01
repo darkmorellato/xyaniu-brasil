@@ -1565,5 +1565,139 @@ class Fase3Melhorias(unittest.TestCase):
         self.assertEqual((st, obj["analise"]["recomendacao"]), (200, "confiar"))
 
 
+class CSSBuyProvedor(unittest.TestCase):
+    def setUp(self):
+        import cssbuy_provider as cbp
+
+        self.cbp = cbp
+        self.tmp = "/tmp/goofish_br_test_cssbuy_session.json"
+        if os.path.exists(self.tmp):
+            os.unlink(self.tmp)
+        self._old = cbp.SESSION_FILE
+        cbp.SESSION_FILE = __import__("pathlib").Path(self.tmp)
+        cbp._CACHE.clear()
+        for h in server.PROVIDER_HEALTH.values():
+            h.update({"ok": True, "fails": 0, "circuit_until": 0, "motivo": ""})
+
+    def tearDown(self):
+        self.cbp.SESSION_FILE = self._old
+        self.cbp._CACHE.clear()
+        if os.path.exists(self.tmp):
+            os.unlink(self.tmp)
+        for h in server.PROVIDER_HEALTH.values():
+            h.update({"ok": True, "fails": 0, "circuit_until": 0, "motivo": ""})
+
+    def test_status_e_sessao(self):
+        self.assertFalse(self.cbp.has_session())
+        st = self.cbp.public_status()
+        self.assertFalse(st["conectado"])
+        self.cbp.SESSION_FILE.write_text(json.dumps({"token": "abc123456789xyz", "device_id": "dev1", "userinfo": {"nickName": "dark"}, "cookies": []}), encoding="utf-8")
+        st = self.cbp.public_status()
+        self.assertTrue(st["conectado"])
+        self.assertEqual(st["usuario"], "dark")
+        self.assertIn("xyz", st["token_hint"])
+        self.assertNotIn("abc123456789", str(st))
+        self.cbp.logout()
+        self.assertFalse(self.cbp.has_session())
+
+    def _resp(self, obj, status=200):
+        r = mock.Mock()
+        r.status_code = status
+        r.text = json.dumps(obj)
+        r.json.return_value = obj
+        return r
+
+    def test_login_obrigatorio(self):
+        self.cbp.SESSION_FILE.write_text(json.dumps({"token": "tok", "cookies": []}), encoding="utf-8")
+        with mock.patch.object(self.cbp.requests, "get", return_value=self._resp({"code": 9999, "msg": "login request"})):
+            with self.assertRaises(self.cbp.CSSBuyLoginRequired):
+                self.cbp.search("llano v12")
+        with mock.patch.object(self.cbp.requests, "get", return_value=self._resp({"code": 401, "msg": "x"}, status=401)):
+            with self.assertRaises(self.cbp.CSSBuyLoginRequired):
+                self.cbp.search("llano v12")
+        # sem token nem tenta rede
+        self.cbp.logout()
+        with mock.patch.object(self.cbp.requests, "get") as g:
+            with self.assertRaises(self.cbp.CSSBuyLoginRequired):
+                self.cbp.search("x")
+            self.assertEqual(g.call_count, 0)
+
+    def test_search_task_e_parse(self):
+        self.cbp.SESSION_FILE.write_text(json.dumps({"token": "tok-123", "device_id": "dev1", "cookies": [{"name": "cf_clearance", "value": "ok"}]}), encoding="utf-8")
+        task = self._resp({"code": 0, "data": "task-abc"})
+        result = self._resp({"code": 0, "data": {"searchTaskResultVOList": [
+            {"itemId": "978585976963", "itemName": "绿巨能 Llano V12 散热器", "itemPrice": "168.00",
+             "itemImage": "http://img.alicdn.com/a.jpg", "itemUrl": "https://www.goofish.com/item?id=978585976963",
+             "sellerName": "Loja X", "area": "SP"},
+            {"itemName": "sem id", "itemUrl": "https://www.goofish.com/item?id=111222333444", "itemPrice": 99},
+        ]}})
+        with mock.patch.object(self.cbp.requests, "get", side_effect=[task, result]) as g:
+            out = self.cbp.search("llano v12", page=1)
+            self.assertGreaterEqual(g.call_count, 2)
+        first_call = g.call_args_list[0]
+        self.assertEqual(first_call.args[0], "https://www.cssbuy.com/api/v3/search/keyword")
+        self.assertEqual(first_call.kwargs["params"]["source"], 11)
+        self.assertEqual(first_call.kwargs["params"]["keyword"], "llano v12")
+        self.assertEqual(first_call.kwargs["headers"]["Authorization"], "Bearer tok-123")
+        self.assertEqual(first_call.kwargs["cookies"].get("cf_clearance"), "ok")
+        self.assertEqual(g.call_args_list[1].args[0], "https://www.cssbuy.com/api/v3/search/result")
+        self.assertEqual(g.call_args_list[1].kwargs["params"]["taskId"], "task-abc")
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0]["offerId"], "978585976963")
+        self.assertEqual(out[0]["price"], "168.00")
+        self.assertEqual(out[0]["storeName"], "Loja X")
+        self.assertEqual(out[1]["offerId"], "111222333444")
+        self.assertEqual(out[0]["platform"], "xianyu")
+
+    def test_fallback_cssbuy_no_do_search(self):
+        raw = [{"offerId": "1110000000777", "title": "绿巨能 Llano V12 散热器 CSSBuy", "price": "168", "platform": "xianyu", "image": "", "storeName": "Loja CSSBuy"}]
+        with mock.patch.dict(os.environ, {"GOOFISH_AI_AUTO_SEARCH": "0"}), mock.patch.object(
+            server.compra, "cotacao", return_value=COTACAO
+        ), mock.patch.object(server.gd, "suggest", return_value=[]), mock.patch.object(
+            server.gd, "hitnum", return_value=1
+        ), mock.patch.object(server.bg, "buscar_pagina", return_value=[]), mock.patch.object(
+            server, "_fetch_hubbuy", return_value=[]
+        ), mock.patch.object(server, "_fetch_cssbuy", return_value=raw) as fcb, mock.patch.object(
+            server, "do_catalog_search", return_value=({"itens": []}, 200)
+        ), mock.patch.object(server.cbp, "has_session", return_value=True):
+            server.PAGE_CACHE.clear()
+            obj, st = server.do_search({"q": ["llano v12"], "ocultar_iscas": ["0"]})
+        self.assertEqual(st, 200, obj)
+        self.assertEqual(obj["fonte"], "cssbuy")
+        self.assertEqual(obj["fontes_usadas"], ["cssbuy"])
+        self.assertEqual(obj["itens"][0]["id"], "1110000000777")
+        self.assertTrue(fcb.called)
+
+    def test_ampliar_soma_cssbuy_ao_hubbuy(self):
+        hb = [{"offerId": "1110000000888", "title": "Llano V12 Hubbuy", "price": "170", "platform": "xianyu", "image": "", "storeName": "Loja H"}]
+        cb = [{"offerId": "1110000000999", "title": "Llano V12 CSSBuy", "price": "160", "platform": "xianyu", "image": "", "storeName": "Loja C"}]
+        def fake_hubbuy(termo, *a, **k):
+            return list(hb)
+        with mock.patch.dict(os.environ, {"GOOFISH_AI_AUTO_SEARCH": "0"}), mock.patch.object(
+            server.compra, "cotacao", return_value=COTACAO
+        ), mock.patch.object(server.gd, "suggest", return_value=[]), mock.patch.object(
+            server.gd, "hitnum", return_value=1
+        ), mock.patch.object(server, "_fetch_hubbuy", side_effect=fake_hubbuy), mock.patch.object(
+            server, "_fetch_cssbuy", return_value=cb
+        ), mock.patch.object(server.cbp, "has_session", return_value=True):
+            server.PAGE_CACHE.clear()
+            obj, st = server.do_search({"q": ["llano v12"], "ocultar_iscas": ["0"], "similares": ["1"]})
+        self.assertEqual(st, 200, obj)
+        ids_res = {x["id"] for x in obj["itens"]}
+        self.assertIn("1110000000888", ids_res)
+        self.assertIn("1110000000999", ids_res)
+        self.assertIn("cssbuy", obj["fontes_usadas"])
+        self.assertIn("hubbuy", obj["fontes_usadas"])
+
+    def test_endpoints_cssbuy_status_e_logout(self):
+        with mock.patch.object(server.cbp, "public_status", return_value={"conectado": False, "token_hint": "", "usuario": ""}):
+            obj, st = server.do_cssbuy_status()
+        self.assertEqual((st, obj["conectado"]), (200, False))
+        with mock.patch.object(server.cbp, "logout") as lo:
+            obj, st = server.do_cssbuy_logout()
+        self.assertEqual((st, obj["ok"]), (200, True))
+        self.assertTrue(lo.called)
+
+
 if __name__ == "__main__":
     unittest.main()

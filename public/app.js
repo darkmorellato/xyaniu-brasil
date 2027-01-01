@@ -1733,8 +1733,9 @@
     const meta = [`${state.items.length} exibido(s) · página ${state.page}`];
     const total = Number(data.goofish_total || 0); // o site para de contar em 800 mil
     if (total) meta.push(`${total.toLocaleString("pt-BR")}${total >= 800000 ? "+" : ""} no Xianyu`);
-    const fonteNome = data.fonte === "goofish" ? "Goofish direto" : data.fonte === "catalogo" ? "catálogo local" : "Hubbuy";
-    meta.push(`fonte: ${fonteNome}`);
+    const fonteNomes = { goofish: "Goofish direto", catalogo: "catálogo local", hubbuy: "Hubbuy", cssbuy: "CSSBuy", everyinfra: "EveryInfra", cache: "cache" };
+    const fontesLista = (Array.isArray(data.fontes_usadas) && data.fontes_usadas.length ? data.fontes_usadas : [data.fonte]).filter(Boolean);
+    meta.push(`fonte: ${fontesLista.map((x) => fonteNomes[x] || x).join(" + ")}`);
     if (state.duplicados) meta.push(`${state.duplicados} duplicado(s) oculto(s)`);
     if (data.usou_ia || data.ia_usada || data.fonte === "ia") meta.push("consulta reescrita pela IA ✨");
     if (data.consulta_traduzida) {
@@ -3373,9 +3374,73 @@ ${url}`, "Link do anúncio copiado!");
           )}</div>
         </form>
         <p class="hint">A IA só interpreta a busca, reordena os anúncios reais e analisa o anúncio — ids, preços e links continuam vindo do Goofish/Hubbuy. Sem chave, o resto do app funciona igual.</p>
+        <hr class="ai-sep" />
+        <div class="cssbuy-config">
+          <h3>🏪 CSSBuy (busca ampliada)</h3>
+          <p class="hint">Use sua conta CSSBuy como provedor extra do Xianyu: entra como fallback quando o Hubbuy falha e soma resultados no <b>“Ampliar busca”</b>. A sessão fica só no servidor local em <code>~/.config/goofish-br/cssbuy_session.json</code> (600) e nunca é devolvida ao navegador.</p>
+          <div id="cssbuy-status" class="ai-status">Verificando status do CSSBuy…</div>
+          <div class="row">
+            <button type="button" class="btn btn-yellow btn-sm" data-cssbuy-login>🖥 Abrir login CSSBuy no Chromium</button>
+            <button type="button" class="btn btn-soft btn-sm" data-cssbuy-status>Atualizar status</button>
+            <button type="button" class="btn btn-soft btn-sm danger" data-cssbuy-logout hidden>Desconectar</button>
+          </div>
+        </div>
       </div>`,
       true
     );
+    refreshCssbuyStatus();
+  }
+
+  function cssbuyStatusText(st) {
+    if (!st) return "Não foi possível consultar o status do CSSBuy.";
+    if (st.conectado) {
+      return `Conectado${st.usuario ? " como " + st.usuario : ""} · token ${st.token_hint || "••••"}${st.saude === false ? " · ⚠ sessão pode ter expirado (refaça o login)" : " · ✓ pronto para ampliar buscas"}`;
+    }
+    if (st.login_rodando) return "⏳ Janela de login do CSSBuy aberta no Chromium — entre na sua conta e aguarde o token ser salvo; depois clique em Atualizar status.";
+    return "Não conectado. Clique em “Abrir login CSSBuy no Chromium”, entre na sua conta e aguarde salvar.";
+  }
+
+  async function refreshCssbuyStatus() {
+    const el = $("#cssbuy-status");
+    if (!el) return;
+    try {
+      const st = await api("/api/cssbuy/status");
+      el.textContent = cssbuyStatusText(st);
+      el.className = `ai-status ${st.conectado ? "ok" : ""}`;
+      const out = $("[data-cssbuy-logout]");
+      if (out) out.hidden = !st.conectado;
+      const loginBtn = $("[data-cssbuy-login]");
+      if (loginBtn) loginBtn.disabled = !!st.conectado || !!st.login_rodando;
+      if (st.login_rodando) setTimeout(refreshCssbuyStatus, 3000);
+    } catch (e) {
+      el.textContent = `Erro ao consultar CSSBuy: ${e.message}`;
+      el.className = "ai-status err";
+    }
+  }
+
+  async function cssbuyLoginStart() {
+    try {
+      const res = await fetch("/api/cssbuy/login/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      toast(data.ja_conectado ? "CSSBuy já está conectado!" : "Janela de login do CSSBuy aberta — entre na sua conta");
+      refreshCssbuyStatus();
+    } catch (e) {
+      toast(`CSSBuy: ${e.message}`);
+    }
+  }
+
+  async function cssbuyLogout() {
+    if (!confirm("Desconectar a conta CSSBuy salva neste computador?")) return;
+    try {
+      const res = await fetch("/api/cssbuy/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      toast("CSSBuy desconectado");
+      refreshCssbuyStatus();
+    } catch (e) {
+      toast(`CSSBuy: ${e.message}`);
+    }
   }
 
   function aiFormPayload() {
@@ -4082,6 +4147,9 @@ ${url}`, "Link do anúncio copiado!");
     if (aiQueryBtn) return goSearch(aiQueryBtn.dataset.aiQuery, null, { keepAiExclude: true });
     const aiOpenBtn = t.closest("[data-ai-open]");
     if (aiOpenBtn) return openItem(findItem(aiOpenBtn.dataset.aiOpen));
+    if (t.closest("[data-cssbuy-login]")) return cssbuyLoginStart();
+    if (t.closest("[data-cssbuy-status]")) return refreshCssbuyStatus();
+    if (t.closest("[data-cssbuy-logout]")) return cssbuyLogout();
     if (t.closest("[data-ai-test]")) return aiTestClick();
     if (t.closest("[data-ai-clear]")) return aiClearKey();
     const aiAnalyze = t.closest("[data-ai-analyze]");

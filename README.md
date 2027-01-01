@@ -154,6 +154,23 @@ continuam vindo do Goofish/Hubbuy.
 - **Operação:** `scripts/instalar-servico.sh` instala como serviço systemd de usuário
   (`scripts/goofish-br.service`) e `scripts/backup.sh` gera backup dos dados/configurações.
 
+## CSSBuy como provedor extra (opcional, com sua conta)
+
+- **Conectar:** abra **⚙ Configurações → 🏪 CSSBuy → Abrir login CSSBuy no Chromium**, entre na sua
+  conta CSSBuy na janela que abrir e aguarde o script salvar a sessão em
+  `~/.config/goofish-br/cssbuy_session.json` (chmod 600). A senha nunca é pedida nem armazenada;
+  só o token `css-token`, refresh token, device id e cookies ficam no seu computador.
+- **Como entra nas buscas:** o provedor usa a API interna do CSSBuy para Xianyu
+  (`/api/v3/search/keyword` com `source=11` + polling `/api/v3/search/result`):
+  - **fallback** quando Hubbuy/catálogo/AI não retornam nada (aparece `fonte: CSSBuy`);
+  - **“Ampliar busca” (`similares=1`)**: soma os anúncios do CSSBuy aos do Hubbuy, com
+    deduplicação por ID (`fontes_usadas: ["hubbuy", "cssbuy"]`).
+- **Status/desconectar:** `GET /api/cssbuy/status`, `POST /api/cssbuy/login/start`,
+  `POST /api/cssbuy/logout`; o status aparece no ⚙ e em `/api/status`.
+- **Atenção:** a sessão CSSBuy expira de tempos em tempos (basta reconectar no ⚙); o site pode pedir
+  verificação Cloudflare/Turnstile em alguns casos; use em ritmo normal (o provedor tem cache de 10 min).
+- **CLI:** `python3 cssbuy_provider.py status` / `python3 cssbuy_provider.py search "llano v12"`.
+
 ## Recursos avancados (novos)
 
 - **Filtro por capacidade** (256GB / 512GB / 1TB / 2TB) e ordenacao **Oportunidades** (preco vs mediana, com selo “▼ X%”). Quando o filtro de capacidade esta ativo, os cards mostram o **preco daquela versao**.

@@ -703,3 +703,5 @@ mark { background: #fff3a3; color: inherit; }
 .compare-table.seller-compare-table { min-width: 760px; }
 #ai-main-only-label { cursor: pointer; }
 #ai-hidden-count { color: #7c5cff; font-weight: 700; }
+.ai-sep { border: 0; border-top: 1px solid var(--line); margin: 16px 0 12px; }
+.cssbuy-config h3 { margin: 0 0 6px; font-size: 16px; }
