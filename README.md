@@ -94,6 +94,29 @@ Rotas novas: `GET /api/seller?id=&page=&grupo=`, `POST /api/seller/sync` `{id, p
 `GET /api/catalog/sellers`, `GET /api/catalog/search?q=&seller=&min=&max=&sort=&page=`,
 `POST /api/catalog/import` `{texto|id|ids, pages}`, `POST /api/catalog/remove` `{id}`.
 
+## IA opcional (DeepSeek / opencode-go)
+
+A IA entra como camada de interpretação e ranking — os anúncios, preços, ids e links
+continuam vindo do Goofish/Hubbuy.
+
+- **Configurar:** clique na engrenagem **⚙** no cabeçalho e informe
+  URL base OpenAI-compatible (padrão `https://api.experientiallabs.ai/v1`), modelo
+  (`deepseek-v4.1-flash-1214`) e a **chave API do opencode-go**. A chave fica só no servidor
+  em `~/.config/goofish-br/ai.json` (permissão 600) e nunca é devolvida ao navegador.
+  Também funciona com variáveis de ambiente: `GOOFISH_AI_API_KEY`, `OPENCODE_GO_API_KEY`,
+  `OPENCODE_API_KEY` ou `EXPLABS_API_KEY`.
+- **✨ Melhorar com IA** (na barra de filtros da busca): reescreve a consulta (ex.: `llano v12`
+  → `llano散热器v12`, `绿巨能 V12 笔记本散热器`), sugere termos a evitar (`配件`, `支架`,
+  `定金`…) e **reordena os anúncios atuais** com nota de relevância 0–100, motivo e riscos
+  (badge `✨ IA 95` em cada card).
+- **✨ Analisar com IA** (no modal do anúncio): resumo em PT, pontos positivos, riscos,
+  recomendação (`comprar/avaliar/evitar`) e perguntas prontas para copiar e enviar ao vendedor.
+- **Sem chave:** o app funciona igual; os botões abrem o ⚙ para configurar.
+- **Rotas:** `GET/POST /api/ai/config`, `POST /api/ai/test`, `POST /api/ai/melhorar`,
+  `POST /api/ai/analisar`.
+- **Privacidade/custos:** só título/preço/condição/vendedor/alertas dos anúncios avaliados vão
+  para a API de IA; respostas ficam em cache por 30 min no servidor; há timeout e fallback sem IA.
+
 ## Recursos avancados (novos)
 
 - **Filtro por capacidade** (256GB / 512GB / 1TB / 2TB) e ordenacao **Oportunidades** (preco vs mediana, com selo “▼ X%”). Quando o filtro de capacidade esta ativo, os cards mostram o **preco daquela versao**.

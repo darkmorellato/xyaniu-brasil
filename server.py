@@ -56,6 +56,7 @@ import goofish_direct as gd  # noqa: E402
 import translate as tr  # noqa: E402
 import compra  # noqa: E402
 import auto_tradutor as autotr  # noqa: E402
+import ai_assist as ia  # noqa: E402
 
 sim.configure(lambda *a, **k: bg.buscar_pagina(*a, **k))
 
@@ -1995,6 +1996,68 @@ def _float_ou_none(v):
         return None
 
 
+# ---------------------------------------------------------------------------
+# Assistente de IA (opcional, configurado pelo ⚙ do frontend)
+# ---------------------------------------------------------------------------
+def do_ai_config_get(params=None):
+    return ia.public_config(), 200
+
+
+def do_ai_config_post(payload):
+    try:
+        cfg = ia.save_config(payload if isinstance(payload, dict) else {})
+    except ValueError as e:
+        return {"error": str(e)}, 400
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"Não foi possível salvar a configuração: {e}"}, 500
+    return {"ok": True, "config": cfg}, 200
+
+
+def do_ai_test(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    try:
+        res = ia.testar(override=payload)
+    except ia.AIError as e:
+        return {"ok": False, "error": str(e)}, 502
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"Falha ao testar IA: {e}"}, 500
+    return {"ok": True, **res}, 200
+
+
+def do_ai_melhorar(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    q = str(payload.get("q") or "").strip()[:200]
+    if not q:
+        return {"error": "Informe o termo da busca."}, 400
+    itens = payload.get("itens")
+    if not isinstance(itens, list):
+        itens = []
+    itens = [x for x in itens if isinstance(x, dict)][:40]
+    if not ia.load_config().get("api_key"):
+        return {"error": "Chave de API não configurada. Abra ⚙ Configurações e cole sua chave do opencode-go."}, 400
+    try:
+        res = ia.melhorar(q, itens)
+    except ia.AIError as e:
+        return {"error": str(e)}, 502
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"Erro na IA: {e}"}, 500
+    return {"ok": True, **res}, 200
+
+
+def do_ai_analisar(payload):
+    payload = payload if isinstance(payload, dict) else {}
+    item = payload.get("item") if isinstance(payload.get("item"), dict) else payload
+    if not ia.load_config().get("api_key"):
+        return {"error": "Chave de API não configurada. Abra ⚙ Configurações e cole sua chave do opencode-go."}, 400
+    try:
+        res = ia.analisar(item)
+    except ia.AIError as e:
+        return {"error": str(e)}, 502
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"Erro na IA: {e}"}, 500
+    return {"ok": True, "analise": res}, 200
+
+
 def do_message(payload):
     """Envia mensagem ao vendedor via Playwright (goofish_im.js). Exige login."""
     oid = str(payload.get("id") or "").strip()
@@ -2693,6 +2756,30 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001
                 obj, status = {"error": f"Erro interno: {e}"}, 500
             return self._json(obj, status)
+        if path == "/api/ai/config":
+            try:
+                obj, status = do_ai_config_post(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/ai/test":
+            try:
+                obj, status = do_ai_test(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/ai/melhorar":
+            try:
+                obj, status = do_ai_melhorar(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
+        if path == "/api/ai/analisar":
+            try:
+                obj, status = do_ai_analisar(payload)
+            except Exception as e:  # noqa: BLE001
+                obj, status = {"error": f"Erro interno: {e}"}, 500
+            return self._json(obj, status)
         if path == "/api/watchlist":
             try:
                 obj, status = do_watchlist(payload=payload)
@@ -2724,6 +2811,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/seller": do_seller,
             "/api/catalog/sellers": do_catalog_sellers,
             "/api/catalog/search": do_catalog_search,
+            "/api/ai/config": do_ai_config_get,
         }
         if path in rotas:
             try:

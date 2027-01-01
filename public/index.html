@@ -41,6 +41,9 @@
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
           Como comprar
         </button>
+        <button class="nav-item nav-icon" data-open="settings" id="settings-btn" title="Configurações e IA (chave API do opencode-go)" aria-label="Configurações e IA">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.54 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.54a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09c0 .68.4 1.3 1.03 1.56a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87c.26.63.88 1.03 1.56 1.03H21a2 2 0 1 1 0 4h-.09c-.68 0-1.3.4-1.51 1.03z"/></svg>
+        </button>
       </nav>
     </div>
   </header>
@@ -153,6 +156,7 @@
           <div class="chip-group">
             <button type="button" id="safe-new-btn" class="chip chip-preset" aria-pressed="false" title="Ativa: Somente novo + Sem iscas + Sem alertas + Ampliar busca + Só vendedores confiáveis + Ordenar por Melhor custo-benefício">★ Compra segura (novo)</button>
             <button type="button" id="check-sellers-btn" class="chip" title="Consulta nota, vendas, avaliações e verificação de identidade dos vendedores da página">🛡 Checar vendedores</button>
+            <button type="button" id="ai-enhance-btn" class="chip chip-ai" title="Reordena os anúncios por relevância com IA e sugere termos melhores (configure a chave no ⚙)">✨ Melhorar com IA</button>
             <button type="button" id="expand-toggle" class="chip" aria-pressed="false" title="Busca em chinês, inglês e variações do termo em paralelo">🌐 Ampliar busca</button>
             <button type="button" id="global-toggle" class="chip" aria-pressed="false">🌍 Global / HK</button>
           </div>
@@ -184,6 +188,7 @@
         </div>
       </div>
 
+      <div id="ai-box" class="ai-box" hidden></div>
       <div id="status" class="status" hidden></div>
       <div id="grid" class="grid" aria-live="polite"></div>
       <div id="pagination" class="pagination" hidden></div>

@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""
+Assistente de IA (opcional) para o Goofish BR — OpenAI-compatible (opencode-go / Experiential Labs).
+
+A chave fica somente no servidor local em ~/.config/goofish-br/ai.json (chmod 600)
+ou em variáveis de ambiente. O frontend nunca recebe a chave completa.
+
+Recursos:
+  - reescrever_busca(q): sugere consultas melhores em PT/EN/中文 e termos a excluir
+  - rerank(q, itens): reordena os anúncios reais por relevância para o que o usuário quer
+  - analisar(item): resumo, riscos, pontos positivos e perguntas para o vendedor
+  - testar(): testa a conexão com a API configurada
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from pathlib import Path
+
+import requests
+
+DEFAULT_BASE_URL = os.environ.get("GOOFISH_AI_BASE_URL", "https://api.experientiallabs.ai/v1")
+DEFAULT_MODEL = os.environ.get("GOOFISH_AI_MODEL", "deepseek-v4.1-flash-1214")
+AI_CONFIG_FILE = Path(
+    os.environ.get("GOOFISH_AI_CONFIG")
+    or (Path.home() / ".config" / "goofish-br" / "ai.json")
+)
+ENV_KEYS = ("GOOFISH_AI_API_KEY", "OPENCODE_GO_API_KEY", "EXPLABS_API_KEY", "OPENCODE_API_KEY")
+
+_LOCK = threading.RLock()
+_CACHE: dict[str, tuple[float, object]] = {}
+_CACHE_TTL = 1800.0
+_CACHE_MAX = 240
+
+
+class AIError(Exception):
+    """Erro de configuração ou comunicação com a API de IA."""
+
+
+def _config_file() -> Path:
+    return Path(AI_CONFIG_FILE)
+
+
+def _read_file() -> dict:
+    p = _config_file()
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _env_key() -> str:
+    for name in ENV_KEYS:
+        v = os.environ.get(name, "").strip()
+        if v:
+            return v
+    return ""
+
+
+def _normalize_base_url(url: str) -> str:
+    u = str(url or "").strip().rstrip("/")
+    if not u:
+        return DEFAULT_BASE_URL
+    if not re.match(r"^https?://", u, re.I):
+        raise ValueError("A URL base deve começar com http:// ou https://")
+    return u
+
+
+def _normalize_model(model: str) -> str:
+    m = str(model or "").strip()
+    return m or DEFAULT_MODEL
+
+
+def _mascarar(chave: str) -> str:
+    k = str(chave or "")
+    if not k:
+        return ""
+    if len(k) <= 8:
+        return "•" * len(k)
+    return "•" * 8 + k[-4:]
+
+
+def load_config() -> dict:
+    """Config efetiva (arquivo + variáveis de ambiente)."""
+    with _LOCK:
+        data = _read_file()
+    key = str(data.get("api_key") or "").strip() or _env_key()
+    return {
+        "api_key": key,
+        "base_url": _normalize_base_url(data.get("base_url") or os.environ.get("GOOFISH_AI_BASE_URL") or DEFAULT_BASE_URL),
+        "model": _normalize_model(data.get("model") or os.environ.get("GOOFISH_AI_MODEL") or DEFAULT_MODEL),
+    }
+
+
+def public_config() -> dict:
+    cfg = load_config()
+    key = cfg["api_key"]
+    return {
+        "base_url": cfg["base_url"],
+        "model": cfg["model"],
+        "has_key": bool(key),
+        "key_hint": _mascarar(key),
+        "config_path": str(_config_file()),
+        "default_base_url": DEFAULT_BASE_URL,
+        "default_model": DEFAULT_MODEL,
+    }
+
+
+def save_config(payload: dict) -> dict:
+    """Salva a configuração local. api_key vazio/mascarado mantém a chave atual."""
+    payload = payload if isinstance(payload, dict) else {}
+    with _LOCK:
+        atual = _read_file()
+        base_url = payload.get("base_url")
+        if base_url not in (None, ""):
+            atual["base_url"] = _normalize_base_url(base_url)
+        elif "base_url" in payload:
+            atual["base_url"] = DEFAULT_BASE_URL
+        model = payload.get("model")
+        if model not in (None, ""):
+            atual["model"] = _normalize_model(model)
+        elif "model" in payload:
+            atual["model"] = DEFAULT_MODEL
+        if payload.get("clear_key"):
+            atual["api_key"] = ""
+        else:
+            api_key = str(payload.get("api_key") or "").strip()
+            if api_key and not re.fullmatch(r"[•*]+[0-9A-Za-z_-]{0,6}", api_key):
+                atual["api_key"] = api_key
+        if not atual.get("base_url"):
+            atual["base_url"] = DEFAULT_BASE_URL
+        if not atual.get("model"):
+            atual["model"] = DEFAULT_MODEL
+        p = _config_file()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(json.dumps(atual, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+    _CACHE.clear()
+    return public_config()
+
+
+def _cache_get(key: str):
+    with _LOCK:
+        hit = _CACHE.get(key)
+        if hit and time.time() - hit[0] < _CACHE_TTL:
+            return hit[1]
+        if hit:
+            _CACHE.pop(key, None)
+    return None
+
+
+def _cache_put(key: str, value) -> None:
+    with _LOCK:
+        _CACHE[key] = (time.time(), value)
+        if len(_CACHE) > _CACHE_MAX:
+            for k in list(_CACHE.keys())[: max(1, len(_CACHE) - _CACHE_MAX)]:
+                _CACHE.pop(k, None)
+
+
+def _extrair_json(texto: str):
+    t = str(texto or "").strip()
+    t = re.sub(r"^```(?:json)?\s*", "", t, flags=re.I)
+    t = re.sub(r"\s*```$", "", t)
+    try:
+        return json.loads(t)
+    except Exception:  # noqa: BLE001
+        pass
+    for a, b in (("{", "}"), ("[", "]")):
+        i, j = t.find(a), t.rfind(b)
+        if i >= 0 and j > i:
+            try:
+                return json.loads(t[i : j + 1])
+            except Exception:  # noqa: BLE001
+                continue
+    raise AIError("A resposta da IA não veio em JSON válido.")
+
+
+def _chat(messages: list[dict], *, temperature: float = 0.1, max_tokens: int = 1200, timeout: float = 30.0, parse_json: bool = True, override: dict | None = None):
+    cfg = load_config()
+    if override:
+        if override.get("base_url"):
+            cfg["base_url"] = _normalize_base_url(override["base_url"])
+        if override.get("model"):
+            cfg["model"] = str(override["model"]).strip()
+        k = str(override.get("api_key") or "").strip()
+        if k and not re.fullmatch(r"[•*]+[0-9A-Za-z_-]{0,6}", k):
+            cfg["api_key"] = k
+    key = cfg["api_key"]
+    if not key:
+        raise AIError("Chave de API não configurada. Abra ⚙ Configurações e cole sua chave do opencode-go.")
+    url = cfg["base_url"].rstrip("/") + "/chat/completions"
+    base_payload = {
+        "model": cfg["model"],
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    started = time.time()
+    last_err = None
+    for tentativa in range(2):
+        payload = dict(base_payload)
+        if parse_json and tentativa == 0:
+            payload["response_format"] = {"type": "json_object"}
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        except requests.Timeout as e:
+            raise AIError(f"Tempo esgotado ao chamar a API de IA ({cfg['model']}).") from e
+        except requests.RequestException as e:
+            raise AIError(f"Falha de conexão com a API de IA: {e}") from e
+        if r.status_code in (400, 422) and "response_format" in payload:
+            # alguns provedores não aceitam response_format; tenta de novo sem
+            last_err = r.text[:200]
+            continue
+        if r.status_code >= 400:
+            detalhe = ""
+            try:
+                j = r.json()
+                detalhe = (j.get("error") or {}).get("message") if isinstance(j.get("error"), dict) else (j.get("error") or j.get("message") or "")
+            except Exception:  # noqa: BLE001
+                detalhe = r.text[:200]
+            raise AIError(f"API de IA respondeu HTTP {r.status_code}: {str(detalhe)[:240]}")
+        try:
+            j = r.json()
+        except ValueError as e:
+            raise AIError("A API de IA respondeu algo que não é JSON.") from e
+        try:
+            msg = ((j.get("choices") or [{}])[0].get("message") or {})
+            content = msg.get("content")
+            if isinstance(content, list):
+                content = "".join(str(x.get("text") or "") if isinstance(x, dict) else str(x) for x in content)
+            content = str(content or "")
+        except Exception as e:  # noqa: BLE001
+            raise AIError("Resposta inesperada da API de IA.") from e
+        if parse_json:
+            parsed = _extrair_json(content)
+            return parsed, time.time() - started
+        return content.strip(), time.time() - started
+    raise AIError(f"A API de IA rejeitou a requisição: {last_err or 'erro 400'}")
+
+
+def testar(override: dict | None = None) -> dict:
+    texto, ms = _chat(
+        [
+            {"role": "system", "content": "Responda apenas com a palavra OK."},
+            {"role": "user", "content": "ping"},
+        ],
+        max_tokens=32,
+        timeout=20.0,
+        parse_json=False,
+        override=override if isinstance(override, dict) else None,
+    )
+    cfg = load_config()
+    return {"model": cfg["model"], "resposta": (texto or "")[:80], "ms": int(ms * 1000)}
+
+
+def _limpar_lista(v, limite=5, tam=120) -> list[str]:
+    out = []
+    if isinstance(v, str):
+        v = [v]
+    if isinstance(v, list):
+        for x in v:
+            s = " ".join(str(x or "").split())[:tam]
+            if s and s not in out:
+                out.append(s)
+            if len(out) >= limite:
+                break
+    return out
+
+
+def reescrever_busca(q: str) -> dict:
+    q = " ".join(str(q or "").split())[:200]
+    if not q:
+        raise AIError("Informe o termo de busca.")
+    cache_key = f"rewrite:{load_config()['model']}:{q.lower()}"
+    hit = _cache_get(cache_key)
+    if hit is not None:
+        return hit
+    sys_prompt = (
+        "Você é um especialista em busca no marketplace chinês Xianyu/Goofish. "
+        "O usuário digita um termo (português, inglês ou chinês) e você ajuda a achar o produto certo. "
+        "Responda SOMENTE com JSON válido no formato: "
+        '{"consultas": ["..."], "excluir": ["..."], "categoria": "...", "explicacao": "..."}. '
+        "Regras: até 5 consultas curtas em chinês simplificado (ou marca/modelo em latim + tipo do produto em chinês), "
+        "preservando a marca e o modelo exatos; inclua sinônimos e o tipo do produto (ex.: llano v12 -> "
+        "'llano散热器v12', '绿巨能 V12 笔记本散热器'); não invente modelos diferentes; "
+        "em 'excluir' liste palavras chinesas de acessórios/iscas que devem ser evitadas quando o usuário quer o produto principal "
+        "(ex.: 配件, 支架, 贴膜, 图纸, 维修, 出租, 定金); 'explicacao' em português, curta."
+    )
+    parsed, _ms = _chat(
+        [{"role": "system", "content": sys_prompt}, {"role": "user", "content": q}],
+        max_tokens=600,
+        timeout=25.0,
+    )
+    if not isinstance(parsed, dict):
+        parsed = {}
+    consultas = _limpar_lista(parsed.get("consultas"), limite=5, tam=80)
+    excluir = _limpar_lista(parsed.get("excluir"), limite=12, tam=30)
+    if not consultas:
+        # tenta a chave alternativa que alguns modelos usam
+        consultas = _limpar_lista(parsed.get("queries"), limite=5, tam=80)
+    out = {
+        "consultas": consultas,
+        "excluir": excluir,
+        "categoria": " ".join(str(parsed.get("categoria") or "").split())[:60],
+        "explicacao": " ".join(str(parsed.get("explicacao") or "").split())[:400],
+    }
+    _cache_put(cache_key, out)
+    return out
+
+
+def _sanitize_item(it: dict, *, com_descricao: bool = False) -> dict:
+    it = it if isinstance(it, dict) else {}
+    vinfo = it.get("vendedor_info") if isinstance(it.get("vendedor_info"), dict) else {}
+    cf = vinfo.get("confiabilidade") if isinstance(vinfo.get("confiabilidade"), dict) else {}
+    alertas = []
+    for a in it.get("alertas") or []:
+        if isinstance(a, dict):
+            txt = a.get("texto") or a.get("id") or ""
+        else:
+            txt = str(a or "")
+        txt = " ".join(str(txt).split())[:80]
+        if txt and txt not in alertas:
+            alertas.append(txt)
+    out = {
+        "id": str(it.get("id") or "")[:32],
+        "titulo": " ".join(str(it.get("titulo") or "").split())[:180],
+        "preco_cny": it.get("preco_cny"),
+        "loja": " ".join(str(it.get("loja") or "").split())[:60],
+        "cidade": " ".join(str(it.get("cidade") or "").split())[:40],
+        "condicao": " ".join(str(it.get("condicao") or "").split())[:30],
+        "tags": _limpar_lista(it.get("tags"), limite=6, tam=24),
+        "alertas": alertas[:5],
+    }
+    if vinfo:
+        out["vendedor"] = {
+            "score": cf.get("score"),
+            "rotulo": cf.get("rotulo"),
+            "vendidos": vinfo.get("vendidos"),
+            "total_itens": vinfo.get("total_itens"),
+            "avaliacao_pct": vinfo.get("avaliacao_pct"),
+        }
+    if it.get("compra") and isinstance(it.get("compra"), dict):
+        out["score_compra"] = it["compra"].get("score")
+    if com_descricao:
+        out["descricao"] = " ".join(str(it.get("descricao") or "").split())[:1400]
+    return out
+
+
+def rerank(q: str, itens: list[dict]) -> dict:
+    q = " ".join(str(q or "").split())[:200]
+    if not q:
+        raise AIError("Informe o termo de busca.")
+    limpos = [_sanitize_item(x) for x in (itens or []) if isinstance(x, dict)]
+    limpos = [x for x in limpos if x["id"]][:40]
+    if not limpos:
+        return []
+    import hashlib
+
+    sig = hashlib.sha1(json.dumps([limpos, q.lower()], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    cache_key = f"rerank:{load_config()['model']}:{sig}"
+    hit = _cache_get(cache_key)
+    if hit is not None:
+        return hit
+    sys_prompt = (
+        "Você ajuda um comprador brasileiro a escolher os melhores anúncios reais do Goofish/Xianyu. "
+        "Avalie cada anúncio da lista para o termo de busca do usuário. "
+        "Responda SOMENTE JSON: "
+        '{"avaliacoes": [{"id": "...", "relevancia": 0-100, "produto_principal": true/false, '
+        '"risco": "baixo|medio|alto", "motivo": "frase curta em português", "riscos": ["..."]}], '
+        '"resumo": "frase curta em português"}. '
+        "Regras: relevancia mede o quanto o anúncio é exatamente o produto que o usuário quer "
+        "(penalize acessórios, peças, suportes, adesivos, manuais, aluguel, iscas/定金, modelo errado; "
+        "valorize condição boa, preço competitivo, vendedor confiável, produto completo). "
+        "Use apenas os dados fornecidos; não invente especificações. Todos os ids recebidos devem aparecer uma vez. "
+        "motivo e resumo em português do Brasil, curtos."
+    )
+    user_msg = json.dumps({"termo_busca": q, "anuncios": limpos}, ensure_ascii=False)
+    parsed, _ms = _chat(
+        [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
+        max_tokens=2600,
+        timeout=35.0,
+    )
+    aval = parsed.get("avaliacoes") if isinstance(parsed, dict) else parsed
+    if not isinstance(aval, list):
+        aval = []
+    valid_ids = {x["id"] for x in limpos}
+    out = []
+    vistos = set()
+    for a in aval:
+        if not isinstance(a, dict):
+            continue
+        iid = str(a.get("id") or "")
+        if iid not in valid_ids or iid in vistos:
+            continue
+        vistos.add(iid)
+        try:
+            rel = int(round(float(a.get("relevancia"))))
+        except (TypeError, ValueError):
+            rel = 50
+        rel = max(0, min(100, rel))
+        risco = str(a.get("risco") or "").lower()
+        if risco not in ("baixo", "medio", "alto"):
+            risco = "medio"
+        out.append(
+            {
+                "id": iid,
+                "relevancia": rel,
+                "produto_principal": bool(a.get("produto_principal", True)),
+                "risco": risco,
+                "motivo": " ".join(str(a.get("motivo") or "").split())[:180],
+                "riscos": _limpar_lista(a.get("riscos"), limite=4, tam=100),
+            }
+        )
+    out.sort(key=lambda x: -x["relevancia"])
+    resumo = " ".join(str((parsed or {}).get("resumo") if isinstance(parsed, dict) else "").split())[:300]
+    result = {"avaliacoes": out, "resumo": resumo}
+    _cache_put(cache_key, result)
+    return result
+
+
+def melhorar(q: str, itens: list[dict]) -> dict:
+    """Reescreve a busca + reordena os anúncios atuais. Cada parte pode falhar isoladamente."""
+    erros = []
+    sugestoes = {"consultas": [], "excluir": [], "categoria": "", "explicacao": ""}
+    try:
+        sugestoes = reescrever_busca(q)
+    except AIError as e:
+        erros.append(f"consulta: {e}")
+    rerank_res = {"avaliacoes": [], "resumo": ""}
+    try:
+        rerank_res = rerank(q, itens)
+    except AIError as e:
+        erros.append(f"ranking: {e}")
+    if len(erros) == 2:
+        raise AIError("; ".join(erros))
+    return {
+        "consultas": sugestoes.get("consultas") or [],
+        "excluir": sugestoes.get("excluir") or [],
+        "categoria": sugestoes.get("categoria") or "",
+        "explicacao": sugestoes.get("explicacao") or "",
+        "avaliacoes": rerank_res.get("avaliacoes") or [],
+        "resumo": rerank_res.get("resumo") or "",
+        "erros": erros,
+    }
+
+
+def analisar(item: dict) -> dict:
+    limpo = _sanitize_item(item, com_descricao=True)
+    if not limpo.get("id") and not limpo.get("titulo"):
+        raise AIError("Anúncio inválido para análise.")
+    import hashlib
+
+    sig = hashlib.sha1(json.dumps(limpo, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    cache_key = f"analise:{load_config()['model']}:{sig}"
+    hit = _cache_get(cache_key)
+    if hit is not None:
+        return hit
+    sys_prompt = (
+        "Você analisa anúncios do Goofish/Xianyu para um comprador brasileiro. "
+        "Baseie-se SOMENTE nos dados do anúncio; se faltar informação, diga o que confirmar com o vendedor. "
+        "Responda SOMENTE JSON: "
+        '{"resumo": "...", "produto_principal": true/false, "pontos_positivos": ["..."], '
+        '"riscos": ["..."], "perguntas_vendedor": ["..."], '
+        '"recomendacao": "comprar|avaliar|evitar", "justificativa": "..."}. '
+        "Tudo em português do Brasil, curto e objetivo. As perguntas ao vendedor podem vir em chinês simplificado. "
+        "Não invente fatos, preços ou especificações."
+    )
+    parsed, _ms = _chat(
+        [{"role": "system", "content": sys_prompt}, {"role": "user", "content": json.dumps(limpo, ensure_ascii=False)}],
+        max_tokens=1200,
+        timeout=30.0,
+    )
+    if not isinstance(parsed, dict):
+        parsed = {}
+    rec = str(parsed.get("recomendacao") or "avaliar").lower()
+    if rec not in ("comprar", "avaliar", "evitar"):
+        rec = "avaliar"
+    out = {
+        "resumo": " ".join(str(parsed.get("resumo") or "").split())[:600],
+        "produto_principal": bool(parsed.get("produto_principal", True)),
+        "pontos_positivos": _limpar_lista(parsed.get("pontos_positivos"), limite=6, tam=160),
+        "riscos": _limpar_lista(parsed.get("riscos"), limite=6, tam=160),
+        "perguntas_vendedor": _limpar_lista(parsed.get("perguntas_vendedor"), limite=6, tam=200),
+        "recomendacao": rec,
+        "justificativa": " ".join(str(parsed.get("justificativa") or "").split())[:400],
+    }
+    _cache_put(cache_key, out)
+    return out
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Assistente de IA do Goofish BR")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("config")
+    p_t = sub.add_parser("test")
+    p_r = sub.add_parser("rewrite")
+    p_r.add_argument("q")
+    args = ap.parse_args()
+    try:
+        if args.cmd == "config":
+            print(json.dumps(public_config(), ensure_ascii=False, indent=2))
+        elif args.cmd == "test":
+            print(json.dumps(testar(), ensure_ascii=False, indent=2))
+        elif args.cmd == "rewrite":
+            print(json.dumps(reescrever_busca(args.q), ensure_ascii=False, indent=2))
+    except AIError as e:
+        print(f"Erro IA: {e}")
+        raise SystemExit(2)

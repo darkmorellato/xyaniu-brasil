@@ -1217,5 +1217,156 @@ class VendedoresCatalogo(unittest.TestCase):
         self.assertEqual(st2, 400)
 
 
+class AssistenteIA(unittest.TestCase):
+    """Configuração da chave no servidor + cliente OpenAI-compatible, tudo offline."""
+
+    def setUp(self):
+        import ai_assist
+
+        self.ia = ai_assist
+        self.tmp = "/tmp/goofish_br_test_ai.json"
+        if os.path.exists(self.tmp):
+            os.unlink(self.tmp)
+        self._old_file = ai_assist.AI_CONFIG_FILE
+        ai_assist.AI_CONFIG_FILE = self.tmp
+        ai_assist._CACHE.clear()
+        self._envs = {k: os.environ.get(k) for k in list(ai_assist.ENV_KEYS) + ["GOOFISH_AI_BASE_URL", "GOOFISH_AI_MODEL"]}
+        for k in ai_assist.ENV_KEYS:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        self.ia.AI_CONFIG_FILE = self._old_file
+        self.ia._CACHE.clear()
+        for k, v in self._envs.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        if os.path.exists(self.tmp):
+            os.unlink(self.tmp)
+
+    def test_config_salva_mascara_e_remove(self):
+        c0 = self.ia.public_config()
+        self.assertFalse(c0["has_key"])
+        self.assertEqual(c0["model"], "deepseek-v4.1-flash-1214")
+        c1 = self.ia.save_config({"api_key": "sk-teste-segredo-1234", "base_url": "https://api.exemplo.ai/v1/", "model": "deepseek-v4.1-flash-1214"})
+        self.assertTrue(c1["has_key"])
+        self.assertIn("1234", c1["key_hint"])
+        self.assertNotIn("sk-teste-segredo", str(c1))
+        self.assertEqual(c1["base_url"], "https://api.exemplo.ai/v1")
+        self.assertEqual(oct(os.stat(self.tmp).st_mode & 0o777), "0o600")
+        # chave em branco ou mascarada mantém a atual
+        self.ia.save_config({"api_key": "", "model": "outro-modelo"})
+        loaded = self.ia.load_config()
+        self.assertEqual(loaded["api_key"], "sk-teste-segredo-1234")
+        self.assertEqual(loaded["model"], "outro-modelo")
+        self.ia.save_config({"api_key": c1["key_hint"]})
+        self.assertEqual(self.ia.load_config()["api_key"], "sk-teste-segredo-1234")
+        # clear_key remove
+        c2 = self.ia.save_config({"clear_key": True})
+        self.assertFalse(c2["has_key"])
+        with self.assertRaises(ValueError):
+            self.ia.save_config({"base_url": "ftp://x"})
+
+    def test_env_key_fallback(self):
+        os.environ["OPENCODE_GO_API_KEY"] = "sk-env-9999"
+        c = self.ia.public_config()
+        self.assertTrue(c["has_key"])
+        self.assertEqual(c["key_hint"][-4:], "9999")
+        self.assertEqual(self.ia.load_config()["api_key"], "sk-env-9999")
+
+    def _resp(self, content, status=200):
+        r = mock.Mock()
+        r.status_code = status
+        r.text = str(content)
+        r.json.return_value = {"choices": [{"message": {"content": content}}]}
+        return r
+
+    def test_testar_conexao_e_json(self):
+        self.ia.save_config({"api_key": "sk-x", "base_url": "https://api.exemplo.ai/v1", "model": "m1"})
+        with mock.patch.object(self.ia.requests, "post", return_value=self._resp("OK")) as post:
+            res = self.ia.testar()
+        self.assertEqual(res["model"], "m1")
+        self.assertEqual(res["resposta"], "OK")
+        body = post.call_args.kwargs
+        self.assertEqual(post.call_args.args[0], "https://api.exemplo.ai/v1/chat/completions")
+        self.assertEqual(body["headers"]["Authorization"], "Bearer sk-x")
+        # resposta JSON entre markdown é aceita
+        parsed = self.ia._extrair_json('```json\n{"consultas": ["a"]}\n```')
+        self.assertEqual(parsed, {"consultas": ["a"]})
+        # erro HTTP vira AIError sem vazar a chave
+        r = mock.Mock(status_code=401, text="Unauthorized")
+        r.json.return_value = {"error": {"message": "Invalid API key"}}
+        with mock.patch.object(self.ia.requests, "post", return_value=r), mock.patch.object(self.ia, "_cache_get", return_value=None):
+            with self.assertRaises(self.ia.AIError) as ctx:
+                self.ia.testar()
+        self.assertIn("401", str(ctx.exception))
+        self.assertNotIn("sk-x", str(ctx.exception))
+
+    def test_sem_chave_erro(self):
+        with self.assertRaises(self.ia.AIError):
+            self.ia.testar()
+
+    def test_reescrever_e_rerank_validam(self):
+        self.ia.save_config({"api_key": "sk-x"})
+        fake_rewrite = {"consultas": ["llano散热器v12", "绿巨能 V12 笔记本散热器"], "excluir": ["配件", "支架"], "categoria": "cooler", "explicacao": "termo ajustado"}
+        with mock.patch.object(self.ia, "_chat", return_value=(fake_rewrite, 0.1)):
+            r = self.ia.reescrever_busca("llano v12")
+        self.assertEqual(r["consultas"][0], "llano散热器v12")
+        fake_rerank = {
+            "avaliacoes": [
+                {"id": "2", "relevancia": 30, "produto_principal": False, "risco": "alto", "motivo": "acessório", "riscos": ["não é o cooler"]},
+                {"id": "1", "relevancia": 95, "produto_principal": True, "risco": "baixo", "motivo": "é o V12", "riscos": []},
+                {"id": "999", "relevancia": 80},
+            ],
+            "resumo": "melhor é o 1",
+        }
+        itens = [
+            {"id": "1", "titulo": "绿巨能 llano V12 散热器", "preco_cny": 168},
+            {"id": "2", "titulo": "支架 para notebook", "preco_cny": 20},
+        ]
+        with mock.patch.object(self.ia, "_chat", return_value=(fake_rerank, 0.2)):
+            r = self.ia.rerank("llano v12", itens)
+        self.assertEqual([a["id"] for a in r["avaliacoes"]], ["1", "2"])
+        self.assertEqual(r["avaliacoes"][0]["relevancia"], 95)
+        self.assertFalse(r["avaliacoes"][1]["produto_principal"])
+        self.assertEqual(r["resumo"], "melhor é o 1")
+
+        fake_analise = {
+            "resumo": "Cooler V12 usado", "produto_principal": True, "pontos_positivos": ["preço bom"],
+            "riscos": ["usado"], "perguntas_vendedor": ["电池?"], "recomendacao": "avaliar", "justificativa": "confira estado",
+        }
+        with mock.patch.object(self.ia, "_chat", return_value=(fake_analise, 0.2)):
+            a = self.ia.analisar({"id": "1", "titulo": "cooler", "preco_cny": 150})
+        self.assertEqual(a["recomendacao"], "avaliar")
+        self.assertEqual(a["perguntas_vendedor"], ["电池?"])
+
+    def test_endpoints_servidor_ia(self):
+        obj, st = server.do_ai_config_get()
+        self.assertEqual(st, 200)
+        self.assertFalse(obj["has_key"])
+        obj, st = server.do_ai_config_post({"api_key": "sk-servidor-4321", "model": "deepseek-v4.1-flash-1214"})
+        self.assertEqual(st, 200)
+        self.assertTrue(obj["ok"])
+        self.assertTrue(obj["config"]["has_key"])
+        obj, st = server.do_ai_config_post({"base_url": "ftp://ruim"})
+        self.assertEqual(st, 400)
+        with mock.patch.object(server.ia, "testar", return_value={"model": "m", "resposta": "OK", "ms": 10}):
+            obj, st = server.do_ai_test({})
+        self.assertEqual((st, obj["ok"]), (200, True))
+        with mock.patch.object(server.ia, "melhorar", return_value={
+            "consultas": ["llano散热器v12"], "excluir": [], "categoria": "", "explicacao": "",
+            "avaliacoes": [{"id": "1", "relevancia": 90}], "resumo": "ok", "erros": [],
+        }):
+            obj, st = server.do_ai_melhorar({"q": "llano v12", "itens": [{"id": "1", "titulo": "x"}]})
+        self.assertEqual(st, 200)
+        self.assertEqual(obj["avaliacoes"][0]["relevancia"], 90)
+        with mock.patch.object(server.ia, "analisar", return_value={"resumo": "ok", "recomendacao": "avaliar"}):
+            obj, st = server.do_ai_analisar({"item": {"id": "1", "titulo": "x"}})
+        self.assertEqual((st, obj["analise"]["resumo"]), (200, "ok"))
+        obj, st = server.do_ai_melhorar({"q": "", "itens": []})
+        self.assertEqual(st, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

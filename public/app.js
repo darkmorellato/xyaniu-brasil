@@ -86,6 +86,8 @@
     terms: [],
     pageSize: 24,
     autoTranslate: true,
+    ai: null,
+    aiLoading: false,
   };
   const pool = new Map();
   let modalItemId = null;
@@ -108,6 +110,7 @@
     min: $("#min"), max: $("#max"), count: $("#list-count"), rateNote: $("#rate-note"),
     pageSize: $("#page-size"), autoTranslate: $("#auto-translate"), pagination: $("#pagination"),
     feedsPanel: $("#feeds-panel"), sellersView: $("#sellers-view"), sellersCount: $("#sellers-count"),
+    aiBox: $("#ai-box"),
   };
 
   /* ---------- utilitarios ---------- */
@@ -729,6 +732,11 @@
       : `<span class="avatar">${esc(seller.slice(0, 1).toUpperCase())}</span>`;
     const saved = inList(it.id);
     const cmp = compareIds.includes(String(it.id));
+    const ia = it.ia && typeof it.ia === "object" ? it.ia : null;
+    const iaTip = ia ? [ia.motivo, ...(ia.riscos || [])].filter(Boolean).join(" · ") : "";
+    const iaBadge = ia
+      ? `<span class="ia-pill${ia.produto_principal === false ? " ia-warn" : ""}${ia.risco === "alto" ? " ia-risk" : ""}" title="${esc(iaTip)}">✨ IA ${esc(String(ia.relevancia ?? "?"))}${ia.produto_principal === false ? " · não é o principal" : ""}</span>`
+      : "";
     const preco = precoExibicao(it);
     const temPreco = it.preco_cny != null || preco > 0;
     const cap = state.filters.capacidade;
@@ -765,7 +773,7 @@
           </div>
           <div class="landed-slot">${temPreco ? landedLineHtml(it, preco) : ""}</div>
           <div class="seller">${avatar}<span class="name">${esc(seller)}${it.cidade ? " · " + esc(it.cidade) : ""}</span></div>
-          <div class="seller-meta-row">${sellerTrustPillHtml(it)}</div>
+          <div class="seller-meta-row">${sellerTrustPillHtml(it)}${iaBadge}</div>
         </div>
       </article>`;
   }
@@ -1598,6 +1606,10 @@
       els.title.textContent = `“${state.query}”`;
       els.meta.textContent = "Buscando… a primeira busca de um termo pode levar até 30 s";
       setStatus("");
+      if (els.aiBox) {
+        els.aiBox.hidden = true;
+        els.aiBox.innerHTML = "";
+      }
     }
     const params = searchParams();
     const key = JSON.stringify(params);
@@ -2362,6 +2374,7 @@ ${url}`, "Link do anúncio copiado!");
           <div class="item-desc-pt" id="item-desc-pt" hidden></div>
           <div class="tags" id="item-tags-slot">${tagsHtml(it, 12)}${it.frete_gratis ? `<span class="tag tag-good">Frete grátis na China</span>` : ""}</div>
           <div id="item-alert-slot">${alerts.length ? `<div class="alert-box${grave ? " grave" : ""}"><b>⚠ Atenção:</b> ${alerts.map((a) => esc(a.texto)).join(" · ")}. Pergunte antes de pagar.</div>` : ""}</div>
+          <div id="ai-item-box" class="ai-box" hidden></div>
           <div class="buy-row">
             <a class="btn btn-yellow" href="${esc(cssbuyUrl(id))}" target="_blank" rel="noopener">Comprar no CSSBuy ↗</a>
             <button type="button" class="btn btn-dark${saved ? " on" : ""}" data-act="save" data-id="${esc(id)}" data-text="1">${saved ? "♥ Salvo" : "♡ Salvar"}</button>
@@ -2373,6 +2386,7 @@ ${url}`, "Link do anúncio copiado!");
             <button type="button" class="btn btn-soft btn-sm" data-copy-pt>Copiar título em PT</button>
             <button type="button" class="btn btn-soft btn-sm" data-toggle-desc title="Alterna entre chinês original e tradução">Ver só PT</button>
             <button type="button" class="btn btn-soft btn-sm" data-act="compare" data-id="${esc(id)}">⚖ Comparar</button>
+            <button type="button" class="btn btn-soft btn-sm btn-ai" data-ai-analyze data-id="${esc(id)}" title="Resumo, riscos e perguntas ao vendedor gerados pela IA">✨ Analisar com IA</button>
             <button type="button" class="btn btn-soft btn-sm" data-share-item>Compartilhar</button>
             <a class="btn btn-soft btn-sm" href="${esc(goofishUrl(id))}" target="_blank" rel="noopener">Ver no Goofish ↗</a>
             <a class="btn btn-soft btn-sm" href="${esc(translate)}" target="_blank" rel="noopener">Traduzir ↗</a>
@@ -3175,12 +3189,302 @@ ${url}`, "Link do anúncio copiado!");
     if (section === "login") $("#guide-login").scrollIntoView();
   }
 
+  /* ---------- IA (opcional, chave configurada no ⚙) ---------- */
+  async function loadAiConfig() {
+    try {
+      state.ai = await api("/api/ai/config");
+    } catch {
+      state.ai = null;
+    }
+    updateAiButton();
+  }
+
+  function updateAiButton() {
+    const ok = !!(state.ai && state.ai.has_key);
+    const btn = $("#ai-enhance-btn");
+    if (btn) {
+      btn.classList.toggle("ai-configured", ok);
+      btn.title = ok
+        ? `IA configurada (${state.ai.model}) — reordena os anúncios e sugere buscas melhores`
+        : "Configure sua chave de API no ⚙ para usar a IA";
+    }
+    const gear = $("#settings-btn");
+    if (gear) gear.classList.toggle("ai-configured", ok);
+  }
+
+  function aiConfigStatus(text, cls = "") {
+    const el = $("#ai-config-status");
+    if (!el) return;
+    el.className = `ai-status ${cls}`;
+    el.textContent = text;
+  }
+
+  function openAiSettings(statusMsg = "", statusCls = "") {
+    const cfg = state.ai || {};
+    const ok = !!cfg.has_key;
+    openModal(
+      `<div class="ai-config">
+        <h2>⚙ Configurações · IA</h2>
+        <p class="hint">A chave fica salva somente no seu computador em <code>${esc(cfg.config_path || "~/.config/goofish-br/ai.json")}</code> (permissão 600) e é usada pelo servidor local. Ela não é devolvida ao navegador depois de salva.</p>
+        <form id="ai-settings-form" autocomplete="off">
+          <label class="ai-field">URL base (API OpenAI-compatible)
+            <input id="ai-base-url" type="url" spellcheck="false" placeholder="${esc(cfg.default_base_url || "https://api.experientiallabs.ai/v1")}" value="${esc(cfg.base_url || "")}" />
+          </label>
+          <label class="ai-field">Modelo
+            <input id="ai-model" type="text" spellcheck="false" placeholder="${esc(cfg.default_model || "deepseek-v4.1-flash-1214")}" value="${esc(cfg.model || "")}" />
+          </label>
+          <label class="ai-field">Chave API do opencode-go
+            <input id="ai-api-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="${
+              ok ? `Chave salva (${esc(cfg.key_hint || "••••")}) — deixe em branco para manter` : "Cole sua chave aqui (ex.: sk-...)"
+            }" />
+          </label>
+          <div class="row ai-config-actions">
+            <button type="submit" class="btn btn-yellow btn-sm">Salvar</button>
+            <button type="button" class="btn btn-soft btn-sm" data-ai-test>Testar conexão</button>
+            ${ok ? `<button type="button" class="btn btn-soft btn-sm danger" data-ai-clear>Remover chave</button>` : ""}
+            <button type="button" class="btn btn-soft btn-sm" data-close>Fechar</button>
+          </div>
+          <div id="ai-config-status" class="ai-status ${esc(statusCls)}">${esc(
+            statusMsg || (ok ? `Chave configurada: ${cfg.key_hint || "••••"} · Modelo: ${cfg.model || ""}` : "Nenhuma chave configurada ainda.")
+          )}</div>
+        </form>
+        <p class="hint">A IA só interpreta a busca, reordena os anúncios reais e analisa o anúncio — ids, preços e links continuam vindo do Goofish/Hubbuy. Sem chave, o resto do app funciona igual.</p>
+      </div>`,
+      true
+    );
+  }
+
+  function aiFormPayload() {
+    const payload = {
+      base_url: ($("#ai-base-url")?.value || "").trim(),
+      model: ($("#ai-model")?.value || "").trim(),
+    };
+    const key = ($("#ai-api-key")?.value || "").trim();
+    if (key) payload.api_key = key;
+    return payload;
+  }
+
+  async function saveAiSettings() {
+    const res = await fetch("/api/ai/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(aiFormPayload()),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+    state.ai = data.config;
+    updateAiButton();
+    return data.config;
+  }
+
+  async function aiSaveClick() {
+    try {
+      const cfg = await saveAiSettings();
+      openAiSettings(`Configuração salva! ${cfg.has_key ? `Chave: ${cfg.key_hint}` : "Sem chave"} · Modelo: ${cfg.model}`, "ok");
+      toast("Configuração de IA salva!");
+    } catch (e) {
+      aiConfigStatus(`Erro ao salvar: ${e.message}`, "err");
+    }
+  }
+
+  async function aiTestClick() {
+    const payload = aiFormPayload();
+    if (!payload.api_key && !(state.ai && state.ai.has_key)) {
+      aiConfigStatus("Cole a chave antes de testar.", "err");
+      return;
+    }
+    const btn = $("[data-ai-test]");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Testando…";
+    }
+    aiConfigStatus("Testando conexão com a API de IA…");
+    try {
+      const res = await fetch("/api/ai/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+      aiConfigStatus(`Conexão OK ✓ · modelo ${data.model} · ${data.ms} ms${payload.api_key ? " — clique em Salvar para usar essa chave" : ""}`, "ok");
+    } catch (e) {
+      aiConfigStatus(`Falha no teste: ${e.message}`, "err");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Testar conexão";
+      }
+    }
+  }
+
+  async function aiClearKey() {
+    try {
+      const res = await fetch("/api/ai/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_key: true, base_url: ($("#ai-base-url")?.value || "").trim() || undefined, model: ($("#ai-model")?.value || "").trim() || undefined }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      state.ai = data.config;
+      updateAiButton();
+      openAiSettings("Chave removida. O app continua funcionando sem IA.", "ok");
+    } catch (e) {
+      aiConfigStatus(`Erro ao remover: ${e.message}`, "err");
+    }
+  }
+
+  function compactItemForAi(it, full = false) {
+    const v = (it && it.vendedor_info) || {};
+    return {
+      id: String((it && it.id) || ""),
+      titulo: it.titulo || "",
+      descricao: String(it.descricao || "").slice(0, full ? 1400 : 400),
+      preco_cny: it.preco_cny,
+      loja: it.loja || "",
+      cidade: it.cidade || "",
+      condicao: it.condicao || "",
+      tags: it.tags || [],
+      alertas: (it.alertas || []).map((a) => a.texto || a.id),
+      vendedor_info: v,
+      compra: it.compra || null,
+    };
+  }
+
+  function renderAiBox(data) {
+    const box = els.aiBox;
+    if (!box) return;
+    const parts = [];
+    if (data.resumo) parts.push(`<div class="ai-summary"><b>✨ IA:</b> ${esc(data.resumo)}</div>`);
+    if (data.explicacao) parts.push(`<div class="hint">${esc(data.explicacao)}</div>`);
+    if ((data.consultas || []).length) {
+      parts.push(
+        `<div class="ai-suggestions"><span>Buscas sugeridas pela IA:</span> ${data.consultas
+          .map((c) => `<button type="button" class="tag ai-query" data-search="${esc(c)}">${esc(c)}</button>`)
+          .join("")}</div>`
+      );
+    }
+    if ((data.excluir || []).length) {
+      parts.push(`<div class="hint">A IA sugere evitar: ${data.excluir.map((x) => `<code>${esc(x)}</code>`).join(" ")}</div>`);
+    }
+    if ((data.erros || []).length) parts.push(`<div class="hint ai-warn">${esc(data.erros.join(" · "))}</div>`);
+    box.innerHTML = parts.join("");
+    box.hidden = !parts.length;
+  }
+
+  async function aiEnhanceSearch() {
+    if (!state.ai || !state.ai.has_key) {
+      toast("Configure sua chave de API no ⚙ para usar a IA");
+      openAiSettings();
+      return;
+    }
+    if (state.view !== "search" || !state.items.length) {
+      toast("Faça uma busca primeiro para a IA avaliar os anúncios");
+      return;
+    }
+    if (state.aiLoading) return;
+    state.aiLoading = true;
+    const btn = $("#ai-enhance-btn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "✨ Analisando…";
+    }
+    try {
+      const res = await fetch("/api/ai/melhorar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          q: state.query,
+          itens: state.items.slice(0, 40).map((it) => compactItemForAi(it, false)),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      const byId = new Map((data.avaliacoes || []).map((a) => [String(a.id), a]));
+      let marked = 0;
+      for (const it of state.items) {
+        const a = byId.get(String(it.id));
+        if (a) {
+          it.ia = a;
+          marked++;
+        }
+      }
+      if (marked) {
+        state.items.sort((a, b) => (b.ia?.relevancia ?? -1) - (a.ia?.relevancia ?? -1));
+        els.grid.innerHTML = state.items.map(cardHtml).join("");
+        syncCompareButtons();
+        translateCards();
+        applyTrustedFilter();
+      }
+      renderAiBox(data);
+      toast(marked ? `IA: ${marked} anúncio(s) avaliado(s) e reordenado(s)` : "IA respondeu, mas sem avaliações dos anúncios");
+    } catch (e) {
+      toast(`IA: ${e.message}`);
+    } finally {
+      state.aiLoading = false;
+      if (btn && btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = "✨ Melhorar com IA";
+      }
+    }
+  }
+
+  async function aiAnalyzeItem(id) {
+    if (!state.ai || !state.ai.has_key) {
+      toast("Configure sua chave de API no ⚙ para usar a IA");
+      openAiSettings();
+      return;
+    }
+    const it = findItem(id) || { id };
+    const box = $("#ai-item-box");
+    if (box) {
+      box.hidden = false;
+      box.innerHTML = `<div class="hint">✨ Analisando anúncio com IA…</div>`;
+    }
+    const btn = $(`[data-ai-analyze][data-id="${CSS.escape(String(id))}"]`);
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch("/api/ai/analisar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ item: compactItemForAi(it, true) }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      const a = data.analise || {};
+      const boxNow = $("#ai-item-box");
+      if (!boxNow || modalItemId !== String(id)) return;
+      const rec = String(a.recomendacao || "avaliar");
+      const recCls = rec === "comprar" ? "otima" : rec === "evitar" ? "cuidado" : "avaliar";
+      boxNow.hidden = false;
+      boxNow.innerHTML = `<div class="ai-analysis">
+        <div class="seller-trust-head"><b>✨ Análise da IA</b><span class="buy-score-pill buy-${esc(recCls)}">${esc(rec)}</span></div>
+        ${a.resumo ? `<p>${esc(a.resumo)}</p>` : ""}
+        ${a.produto_principal === false ? `<div class="alert-box grave"><b>⚠ A IA acha que este anúncio não é o produto principal.</b> Confira antes de comprar.</div>` : ""}
+        ${(a.pontos_positivos || []).length ? `<div><b>Pontos positivos</b><ul>${a.pontos_positivos.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+        ${(a.riscos || []).length ? `<div><b>Riscos / atenção</b><ul>${a.riscos.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+        ${(a.perguntas_vendedor || []).length ? `<div><b>Perguntas para o vendedor</b><div class="ai-questions">${a.perguntas_vendedor.map((q) => `<button type="button" class="tag" data-ai-copy-question="${esc(q)}">${esc(q)}</button>`).join("")}</div></div>` : ""}
+        ${a.justificativa ? `<p class="hint">${esc(a.justificativa)}</p>` : ""}
+      </div>`;
+    } catch (e) {
+      const boxNow = $("#ai-item-box");
+      if (boxNow) {
+        boxNow.hidden = false;
+        boxNow.innerHTML = `<div class="hint ai-warn">Erro na IA: ${esc(e.message)}</div>`;
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   function openPanel(name) {
     if (name === "list") openList();
     else if (name === "calc") openCalc();
     else if (name === "guide" || name === "login") openGuide(name);
     else if (name === "paste") openPaste();
     else if (name === "sellers") openSellersView("");
+    else if (name === "settings") openAiSettings();
     else if (name === "top") window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
@@ -3240,6 +3544,11 @@ ${url}`, "Link do anúncio copiado!");
         .catch(() => toast("Erro ao salvar alerta"));
       return;
     }
+    if (e.target.id === "ai-settings-form") {
+      e.preventDefault();
+      aiSaveClick();
+      return;
+    }
     if (e.target.id === "seller-import-form") {
       e.preventDefault();
       importSellersFromForm();
@@ -3273,6 +3582,15 @@ ${url}`, "Link do anúncio copiado!");
     }
 
     if (t.closest("[data-close]")) return closeModal();
+
+    // IA
+    if (t.closest("#ai-enhance-btn")) return aiEnhanceSearch();
+    if (t.closest("[data-ai-test]")) return aiTestClick();
+    if (t.closest("[data-ai-clear]")) return aiClearKey();
+    const aiAnalyze = t.closest("[data-ai-analyze]");
+    if (aiAnalyze) return aiAnalyzeItem(aiAnalyze.dataset.id || modalItemId);
+    const aiQ = t.closest("[data-ai-copy-question]");
+    if (aiQ) return copyText(aiQ.dataset.aiCopyQuestion || "", "Pergunta copiada!");
 
     if (t.closest("[data-copy-variant]")) {
       if (!modalItemId || !selectedVariant) return toast("Selecione uma versão primeiro");
@@ -3739,6 +4057,7 @@ ${url}`, "Link do anúncio copiado!");
     ).join("");
     renderHot();
     renderCount();
+    loadAiConfig();
     const [rate, status] = await Promise.allSettled([api("/api/rate"), api("/api/status")]);
     if (rate.status === "fulfilled" && rate.value.cny_brl) {
       state.cnyBrl = rate.value.cny_brl;
