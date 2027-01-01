@@ -264,6 +264,25 @@ class Busca(unittest.TestCase):
         cands = server._candidatos_busca("日本 代购", "日本 代购", ["日本 日本 代购"], limite=3)
         self.assertNotIn("日本 日本 代购", cands)
 
+    def test_llano_v12_usa_sugestao_do_goofish(self):
+        def fake_hubbuy(sessao, termo, *a, **k):
+            if termo == "llano散热器v12":
+                return [bruto("1110000000010", "绿巨能llano V12 压风式笔记本散热器", "200")]
+            return []
+
+        def fake_sug(termo, timeout=5):
+            return [{"text": "llano散热器v12"}] if termo == "llano v12" else []
+
+        with mock.patch.object(server.bg, "buscar_pagina", side_effect=fake_hubbuy), mock.patch.object(
+            server.gd, "suggest", side_effect=fake_sug
+        ), mock.patch.object(server.autotr, "traduzir", return_value="普通 v12") as trmock:
+            obj, st = server.do_search({"q": ["llano v12"], "ocultar_iscas": ["0"]})
+        self.assertEqual(st, 200, obj)
+        self.assertEqual(obj["consulta_usada"], "llano散热器v12")
+        self.assertEqual(obj["consulta_traduzida"], "llano散热器v12")
+        self.assertEqual([i["id"] for i in obj["itens"]], ["1110000000010"])
+        self.assertEqual(trmock.call_count, 0)  # marca llano resolvida no dicionario local
+
     def test_similares(self):
         obj, status = server.do_similar({"id": ["1"], "title": ["iPhone 15 港版"], "price": ["4000"]})
         self.assertEqual(status, 200)
@@ -287,6 +306,16 @@ class Tradutor(unittest.TestCase):
         self.at.CACHE_FILE = self._old_cache_file
         self.at._CACHE = None
         self.at._DIRTY = False
+
+    def test_llano_marca_e_contexto(self):
+        import translate as trmod
+
+        self.assertEqual(trmod.traduzir("llano v12")[0], "绿巨能 v12")
+        self.assertEqual(trmod.traduzir("cooler de notebook")[0], "笔记本散热器")
+        cands, _ = trmod.candidatos("llano v12")
+        self.assertIn("llano v12 散热器", cands)
+        self.assertIn("绿巨能 v12 散热器", cands)
+        self.assertFalse(trmod.precisa_traducao_remota("llano v12", "绿巨能 v12"))
 
     def test_pos_processar(self):
         self.assertEqual(self.at._pos_processar("99 novos iPhone", "zh-CN", "pt"), "99% novo(a) iPhone")

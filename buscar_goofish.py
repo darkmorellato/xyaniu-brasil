@@ -93,6 +93,8 @@ BRAND_ALIASES = {
     "ugreen": ["绿联", "Ugreen"],
     "baseus": ["倍思", "Baseus"],
     "dyson": ["戴森", "Dyson"],
+    "llano": ["绿巨能", "llano", "LLANO"],
+    "绿巨能": ["绿巨能", "llano", "LLANO"],
     "roborock": ["石头", "Roborock"],
     "dreame": ["追觅", "Dreame"],
     "bambulab": ["拓竹", "Bambu Lab", "Bambu"],

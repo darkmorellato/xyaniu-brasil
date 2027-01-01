@@ -716,6 +716,9 @@ def _corrida_hubbuy(cands, page, deadline=10, timeout=11, hedge=4.0):
                 except Exception as e:  # noqa: BLE001
                     raw = []
                     erro = str(e) or type(e).__name__
+                if not raw and por_iniciar:
+                    # vazio: nao espera o intervalo do hedge para tentar a proxima
+                    proximo_hedge = 0.0
                 if raw and achado is None:
                     achado = (termo, raw)
             if achado:
@@ -901,6 +904,7 @@ def do_search(params):
     # Traducao PT/EN -> ZH (dicionario local + fallback remoto) e candidatas de busca
     traducao_remota = False
     traducao_en = None
+    sugestoes_goofish = []
     if getattr(p, "usar_original", False):
         cands = [p.q]
         _, termos = tr.traduzir(p.q)
@@ -915,6 +919,38 @@ def do_search(params):
         termos = exp["termos"]
         traducao_remota = exp["traducao_remota"]
         traducao_en = exp["traducao_en"]
+        # Sugestoes anonimas do proprio Goofish: costumam trazer o tipo do produto
+        # junto da marca/modelo (ex.: "llano v12" -> "llano散热器v12"). Quando a
+        # sugestao preserva os tokens do usuario e acrescenta contexto em chines,
+        # ela vira a primeira candidata (mais fiel ao que os anuncios usam).
+        try:
+            q_tokens = [t for t in re.findall(r"[a-z0-9]+", p.q.lower()) if len(t) >= 2]
+            for s in gd.suggest(p.q, timeout=5) or []:
+                txt = (s.get("text") if isinstance(s, dict) else str(s) or "").strip()
+                if not txt or txt.lower() == p.q.lower():
+                    continue
+                compact = txt.lower().replace(" ", "")
+                if q_tokens and not all(tok in compact for tok in q_tokens):
+                    continue
+                if txt in sugestoes_goofish:
+                    continue
+                sugestoes_goofish.append(txt)
+                if len(sugestoes_goofish) >= 4:
+                    break
+            if sugestoes_goofish and not tr.tem_chines(p.q):
+                promovidas = []
+                for s in sugestoes_goofish:
+                    cjk = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+                    if 0 < cjk <= 8 and s.lower() not in {c.lower() for c in cands}:
+                        promovidas.append(s)
+                if promovidas:
+                    cands = promovidas + [c for c in cands if c.lower() not in {x.lower() for x in promovidas}]
+                    for s in promovidas:
+                        for tok in re.findall(r"[\u4e00-\u9fff]+|[a-z0-9]+", s.lower()):
+                            if tok not in termos:
+                                termos.append(tok)
+        except Exception:  # noqa: BLE001
+            pass
     primaria = cands[0] if cands else p.q
     extras = []
     if p.cond == "lacrado":
@@ -924,7 +960,7 @@ def do_search(params):
                 extras.append(v)
     elif p.cond == "novo" and "全新" not in primaria:
         extras.append(f"{primaria} 全新".strip())
-    for v in cands[1:] + bg.gerar_variantes(p.q, 4) + bg.gerar_variantes(primaria, 3):
+    for v in sugestoes_goofish + cands[1:] + bg.gerar_variantes(p.q, 4) + bg.gerar_variantes(primaria, 3):
         if v and v.lower() not in {primaria.lower(), p.q.lower()} and v not in extras:
             extras.append(v)
 

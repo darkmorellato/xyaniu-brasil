@@ -78,6 +78,18 @@ PHRASES = {
     "3d printer": "3D打印机",
     "notebook gamer": "游戏本",
     "gaming laptop": "游戏本",
+    "cooler de notebook": "笔记本散热器",
+    "cooler para notebook": "笔记本散热器",
+    "cooler notebook": "笔记本散热器",
+    "laptop cooler": "笔记本散热器",
+    "notebook cooler": "笔记本散热器",
+    "cooling pad": "笔记本散热器",
+    "base para notebook": "笔记本散热器",
+    "base de notebook": "笔记本散热器",
+    "suporte para notebook": "笔记本支架",
+    "suporte de notebook": "笔记本支架",
+    "pasta termica": "硅脂",
+    "thermal paste": "硅脂",
     "cadeira gamer": "电竞椅",
     "gaming chair": "电竞椅",
     "cadeira ergonomica": "人体工学椅",
@@ -263,6 +275,7 @@ WORDS = {
     "dji": "大疆", "insta360": "影石", "garmin": "佳明",
     "dyson": "戴森", "roborock": "石头", "dreame": "追觅", "bambulab": "拓竹", "bambu": "拓竹",
     "logitech": "罗技", "razer": "雷蛇", "anker": "安克", "ugreen": "绿联", "baseus": "倍思",
+    "llano": "绿巨能", "绿巨能": "绿巨能",
     "bose": "博士", "sennheiser": "森海塞尔", "marshall": "马歇尔", "shure": "舒尔",
     "microsoft": "微软", "google": "谷歌", "pixel": "谷歌",
     "nintendo": "任天堂", "xbox": "xbox", "playstation": "游戏机", "iphone": "iphone",
@@ -284,7 +297,22 @@ ZH_BRANDS = {
     "舒尔", "微软", "谷歌", "一加", "红米", "魅族", "任天堂", "真我", "精工", "卡西欧",
     "西铁城", "劳力士", "欧米茄", "天梭", "耐克", "阿迪达斯", "新百伦", "亚瑟士", "萨洛蒙",
     "彪马", "万斯", "匡威", "巴塔哥尼亚", "始祖鸟", "北面", "优衣库", "蔻驰", "古驰",
-    "路易威登", "普拉达", "爱马仕", "香奈儿", "万代", "oppo", "vivo",
+    "路易威登", "普拉达", "爱马仕", "香奈儿", "万代", "oppo", "vivo", "绿巨能",
+}
+
+# Quando o usuario busca só marca + modelo (ex.: "llano v12"), o Xianyu costuma
+# indexar o titulo com o tipo do produto junto ("绿巨能llano V12 散热器").
+# Estas pistas adicionam o tipo do produto aos candidatos de busca.
+BRAND_CONTEXT = {
+    "绿巨能": "散热器",
+    "llano": "散热器",
+    "戴森": "吸尘器",
+    "dyson": "吸尘器",
+    "dreame": "吸尘器",
+    "roborock": "扫地机器人",
+    "bambulab": "3d打印机",
+    "bambu": "3d打印机",
+    "拓竹": "3d打印机",
 }
 
 # tokens em letras latinas que já são entendidos pelo Xianyu e NÃO devem disparar tradução remota
@@ -520,9 +548,21 @@ def candidatos(q):
             resto = toks[:i] + toks[i + 1 :]
             _add_unico(cands, " ".join([t] + resto))
             _add_unico(cands, t + "".join(resto))
+            ctx = BRAND_CONTEXT.get(t) or BRAND_CONTEXT.get(t.lower())
+            if ctx and ctx not in traduzida:
+                _add_unico(cands, f"{t}{''.join(resto)} {ctx}")
+                _add_unico(cands, f"{t} {''.join(resto)} {ctx}")
+                _add_unico(cands, f"{original} {ctx}")
             break
 
     _add_unico(cands, original)
+    # marca em latin + contexto chines (ex.: "llano v12" -> "llano v12 散热器")
+    orig_norm = normalizar(original)
+    for w in re.findall(r"[a-z0-9]+", orig_norm):
+        ctx = BRAND_CONTEXT.get(w)
+        if ctx and not tem_chines(original) and ctx not in original:
+            _add_unico(cands, f"{original} {ctx}")
+            break
     return cands, termos
 
 
