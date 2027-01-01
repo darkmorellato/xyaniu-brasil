@@ -169,9 +169,12 @@ continuam vindo do Goofish/Hubbuy.
   `POST /api/cssbuy/logout`; o status aparece no ⚙ e em `/api/status`.
 - **Verificação Cloudflare/Turnstile:** a busca do Xianyu no CSSBuy exige um token Turnstile.
   Primeiro o servidor tenta a API direta; se o CSSBuy responder `Cloudflare verification failed`,
-  ele abre automaticamente um Chromium com sua sessão (`cssbuy_search.js`) — basta clicar na
-  verificação na janela que aparecer; o resultado é capturado e fica em cache por 10 min.
-  `GOOFISH_CSSBUY_BROWSER=0` desliga esse modo assistido.
+  ele abre um Chromium **sem automação/CDP** com uma cópia limpa do perfil `cssbuy_profile` e a
+  extensão `cssbuy_ext/` (injeta a sessão, clica na aba 闲鱼 e captura a resposta da busca enviando
+  para `POST /api/cssbuy/ingest`). Basta clicar na verificação “human verification” na janela;
+  o resultado volta automaticamente e fica em cache por 10 min. Em **⚙ → CSSBuy → 🔎 Testar busca
+  CSSBuy** dá para validar o fluxo. `GOOFISH_CSSBUY_BROWSER=0` desliga esse modo assistido.
+  `cssbuy_profile.js` sincroniza a sessão salva com o perfil persistente do Chromium.
 - **Atenção:** a sessão CSSBuy expira de tempos em tempos (basta reconectar no ⚙); use em ritmo normal.
 - **CLI:** `python3 cssbuy_provider.py status` / `python3 cssbuy_provider.py search "llano v12"`.
 

@@ -3381,6 +3381,7 @@ ${url}`, "Link do anúncio copiado!");
           <div id="cssbuy-status" class="ai-status">Verificando status do CSSBuy…</div>
           <div class="row">
             <button type="button" class="btn btn-yellow btn-sm" data-cssbuy-login>🖥 Abrir login CSSBuy no Chromium</button>
+            <button type="button" class="btn btn-soft btn-sm" data-cssbuy-test title="Abre o Chromium com sua sessão CSSBuy; se pedir verificação Cloudflare, clique nela e o resultado volta automaticamente">🔎 Testar busca CSSBuy</button>
             <button type="button" class="btn btn-soft btn-sm" data-cssbuy-status>Atualizar status</button>
             <button type="button" class="btn btn-soft btn-sm danger" data-cssbuy-logout hidden>Desconectar</button>
           </div>
@@ -3427,6 +3428,53 @@ ${url}`, "Link do anúncio copiado!");
       refreshCssbuyStatus();
     } catch (e) {
       toast(`CSSBuy: ${e.message}`);
+    }
+  }
+
+  async function cssbuyTestSearch() {
+    const el = $("#cssbuy-status");
+    const btn = $("[data-cssbuy-test]");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "🔎 Abrindo Chromium…";
+    }
+    if (el) {
+      el.className = "ai-status";
+      el.textContent = "Abrindo o Chromium com sua sessão CSSBuy… Se aparecer a janela “human verification”, clique na verificação e aguarde — o resultado volta sozinho.";
+    }
+    try {
+      const res = await fetch("/api/cssbuy/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ q: "llano散热器v12" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.ok) {
+        const ex = (data.amostra || []).slice(0, 2).map((x) => `${String(x.titulo).slice(0, 38)} (¥${x.preco})`).join(" · ");
+        if (el) {
+          el.className = "ai-status ok";
+          el.textContent = `✓ Busca CSSBuy funcionando: ${data.total} anúncio(s) para "${data.q}". Ex.: ${ex}`;
+        }
+        toast(`CSSBuy OK: ${data.total} anúncio(s)!`);
+      } else {
+        if (el) {
+          el.className = "ai-status err";
+          el.textContent = `CSSBuy respondeu sem resultados: ${data.error || "verifique a sessão"}`;
+        }
+        toast("CSSBuy não retornou anúncios agora");
+      }
+    } catch (e) {
+      if (el) {
+        el.className = "ai-status err";
+        el.textContent = `Falha no teste CSSBuy: ${e.message}`;
+      }
+      toast(`CSSBuy: ${e.message}`);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "🔎 Testar busca CSSBuy";
+      }
     }
   }
 
@@ -4148,6 +4196,7 @@ ${url}`, "Link do anúncio copiado!");
     const aiOpenBtn = t.closest("[data-ai-open]");
     if (aiOpenBtn) return openItem(findItem(aiOpenBtn.dataset.aiOpen));
     if (t.closest("[data-cssbuy-login]")) return cssbuyLoginStart();
+    if (t.closest("[data-cssbuy-test]")) return cssbuyTestSearch();
     if (t.closest("[data-cssbuy-status]")) return refreshCssbuyStatus();
     if (t.closest("[data-cssbuy-logout]")) return cssbuyLogout();
     if (t.closest("[data-ai-test]")) return aiTestClick();

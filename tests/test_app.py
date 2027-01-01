@@ -1696,21 +1696,43 @@ class CSSBuyProvedor(unittest.TestCase):
     def test_cssbuy_cloudflare_usa_navegador_assistido(self):
         self.cbp.SESSION_FILE.write_text(json.dumps({"token": "tok", "cookies": []}), encoding="utf-8")
         server._CSSBUY_BROWSER_CACHE.clear()
-        raw = [{"offerId": "978585976963", "title": "Llano V12 via navegador", "price": "168", "platform": "xianyu", "image": "", "storeName": "Loja"}]
-        fake_proc = mock.Mock(stdout=json.dumps({"ok": True, "itens": raw}) + "\n", stderr="", returncode=0)
-        with mock.patch.object(server.cbp, "search", side_effect=self.cbp.CSSBuyError("CSSBuy respondeu: Cloudflare verification failed")), mock.patch.object(
-            server.subprocess, "run", return_value=fake_proc
-        ) as run, mock.patch.dict(os.environ, {"GOOFISH_CSSBUY_BROWSER": "1"}):
+        brutos = [{"itemId": "978585976963", "itemName": "Llano V12 via navegador", "itemPrice": "168",
+                   "itemImage": "", "itemUrl": "https://www.goofish.com/item?id=978585976963", "sellerName": "Loja"}]
+        esperado = [{"offerId": "978585976963", "title": "Llano V12 via navegador", "price": "168",
+                     "platform": "xianyu", "image": "", "storeName": "Loja", "city": "", "source": "cssbuy"}]
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+
+        def fake_popen(args, **kwargs):
+            # simula a extensão entregando o resultado no /api/cssbuy/ingest
+            n = server._cssbuy_ingest({"itens": brutos})
+            self.assertEqual(n, 1)
+            return fake_proc
+
+        with mock.patch.dict(os.environ, {"GOOFISH_CSSBUY_BROWSER": "1"}), mock.patch.object(
+            server, "_cssbuy_profile_ready", return_value=True
+        ), mock.patch.object(server, "_cssbuy_chromium_exe", return_value="/usr/bin/chromium"), mock.patch.object(
+            server.subprocess, "Popen", side_effect=fake_popen
+        ) as popen, mock.patch.object(
+            server.cbp, "search", side_effect=self.cbp.CSSBuyError("CSSBuy respondeu: Cloudflare verification failed")
+        ):
             out = server._fetch_cssbuy("llano散热器v12", 1, timeout=30)
-        self.assertEqual(out, raw)
-        self.assertIn("cssbuy_search.js", " ".join(run.call_args.args[0]))
+        self.assertEqual(out, esperado)
+        args = popen.call_args.args[0]
+        self.assertTrue(any("--load-extension=" in a and "cssbuy_ext" in a for a in args))
+        self.assertTrue(any("shopSearch?search=" in a for a in args))
+        self.assertTrue(fake_proc.terminate.called)
         # segunda chamada usa cache do modo assistido (não abre navegador de novo)
         with mock.patch.dict(os.environ, {"GOOFISH_CSSBUY_BROWSER": "1"}), mock.patch.object(
+            server, "_cssbuy_profile_ready", return_value=True
+        ), mock.patch.object(server, "_cssbuy_chromium_exe", return_value="/usr/bin/chromium"), mock.patch.object(
+            server.subprocess, "Popen", side_effect=fake_popen
+        ) as popen2, mock.patch.object(
             server.cbp, "search", side_effect=self.cbp.CSSBuyError("Cloudflare verification failed")
-        ), mock.patch.object(server.subprocess, "run", return_value=fake_proc) as run2:
+        ):
             out2 = server._fetch_cssbuy("llano散热器v12", 1, timeout=30)
-        self.assertEqual(out2, raw)
-        self.assertFalse(run2.called)
+        self.assertEqual(out2, esperado)
+        self.assertFalse(popen2.called)
 
     def test_endpoints_cssbuy_status_e_logout(self):
         with mock.patch.object(server.cbp, "public_status", return_value={"conectado": False, "token_hint": "", "usuario": ""}):

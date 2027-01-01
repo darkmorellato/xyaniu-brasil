@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Goofish BR CSSBuy Bridge",
+  "version": "1.0",
+  "description": "Captura resultados de busca do CSSBuy Xianyu e envia ao Goofish BR local.",
+  "permissions": [],
+  "host_permissions": ["https://www.cssbuy.com/*", "http://127.0.0.1:8787/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://www.cssbuy.com/*"],
+      "js": ["inject.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.cssbuy.com/*"],
+      "js": ["bridge.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
